@@ -41,7 +41,6 @@
 
 typedef struct
 {
-    uint8_t shade; /**< GU_FLAT or GU_SMOOTH */
     uint8_t mode;  /**< GU_ADD, GU_SUBTRACT, GU_REVERSE_SUBTRACT, GU_MIN, GU_MAX */
 } PSP_BlendInfo;
 
@@ -77,11 +76,6 @@ typedef struct
 
 typedef struct
 {
-    float x, y, z;
-} __attribute__((packed)) VertV;
-
-typedef struct
-{
     uint32_t col;
     float x, y, z;
 } __attribute__((packed)) VertCV;
@@ -92,12 +86,6 @@ typedef struct
     uint32_t col;
     float x, y, z;
 } __attribute__((packed)) VertTCV;
-
-typedef struct
-{
-    float u, v;
-    float x, y, z;
-} __attribute__((packed)) VertTV;
 
 typedef struct
 {
@@ -258,23 +246,25 @@ static inline int calculateBestSliceSizeForSprite(SDL_Renderer *renderer, const 
     return 0;
 }
 
-static inline void fillSingleSliceVertices(VertTV *vertices, const SDL_Rect *srcrect, const SDL_FRect *dstrect)
+static inline void fillSingleSliceVertices(VertTCV *vertices, const SDL_Rect *srcrect, const SDL_FRect *dstrect, uint32_t col)
 {
     vertices[0].x = dstrect->x;
     vertices[0].y = dstrect->y;
     vertices[0].z = 0.0f;
     vertices[0].u = srcrect->x;
     vertices[0].v = srcrect->y;
+    vertices[0].col = col;
 
     vertices[1].x = dstrect->x + dstrect->w;
     vertices[1].y = dstrect->y + dstrect->h;
     vertices[1].z = 0.0f;
     vertices[1].u = srcrect->x + srcrect->w;
     vertices[1].v = srcrect->y + srcrect->h;
+    vertices[1].col = col;
 }
 
-static inline void fillSpriteVertices(VertTV *vertices, SliceSize *dimensions, SliceSize *sliceSize,
-                                      const SDL_Rect *srcrect, const SDL_FRect *dstrect)
+static inline void fillSpriteVertices(VertTCV *vertices, SliceSize *dimensions, SliceSize *sliceSize,
+                                      const SDL_Rect *srcrect, const SDL_FRect *dstrect, uint32_t col)
 {
 
     int i, j;
@@ -286,7 +276,7 @@ static inline void fillSpriteVertices(VertTV *vertices, SliceSize *dimensions, S
 
     // For avoiding division by zero
     if (dimensions->width == 1 && dimensions->height == 1) {
-        fillSingleSliceVertices(vertices, srcrect, dstrect);
+        fillSingleSliceVertices(vertices, srcrect, dstrect, col);
         return;
     }
 
@@ -309,6 +299,7 @@ static inline void fillSpriteVertices(VertTV *vertices, SliceSize *dimensions, S
             vertices[currentIndex].x = dstrect->x + i * sliceSize->width;
             vertices[currentIndex].y = dstrect->y + j * sliceSize->height;
             vertices[currentIndex].z = 0;
+            vertices[currentIndex].col = col;
 
             if (i == dimensions->width - 1 && hasRemainingWidth) {
                 vertices[currentIndex + 1].u = vertices[currentIndex].u + remainingSrcWidth;
@@ -327,6 +318,7 @@ static inline void fillSpriteVertices(VertTV *vertices, SliceSize *dimensions, S
             }
 
             vertices[currentIndex + 1].z = 0;
+            vertices[currentIndex + 1].col = col;
         }
     }
 }
@@ -493,14 +485,6 @@ static inline int neededPassesForBlendMode(SDL_BlendMode blendMode)
     }
 }
 
-static inline void setShadeModel(PSP_RenderData *data, uint8_t shade)
-{
-    if (data->blendInfo.shade != shade) {
-        sceGuShadeModel(shade);
-        data->blendInfo.shade = shade;
-    }
-}
-
 static inline void setBlendMode(SDL_Renderer *renderer, uint8_t blendMode, int passes)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
@@ -512,7 +496,9 @@ static inline void setBlendMode(SDL_Renderer *renderer, uint8_t blendMode, int p
             data->blendInfo.mode = blendMode;
         }
         break;
-    case SDL_BLENDMODE_BLEND:
+    case SDL_BLENDMODE_BLEND: /**< alpha blending
+    dstRGB = (srcRGB * srcA) + (dstRGB * (1-srcA))
+    dstA = srcA + (dstA * (1-srcA)) */
         switch (passes) {
             case 0: // RGB pass
                 sceGuEnable(GU_BLEND);
@@ -521,7 +507,6 @@ static inline void setBlendMode(SDL_Renderer *renderer, uint8_t blendMode, int p
                 break;
             case 1: // Alpha pass
                 sceGuPixelMask(MASK_RGB);
-                sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
                 sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_ALPHA, 0xFFFFFFFF, 0);
                 break;
             default:
@@ -546,7 +531,6 @@ static inline void setBlendMode(SDL_Renderer *renderer, uint8_t blendMode, int p
                 sceGuBlendFunc(GU_ADD, GU_DST_COLOR, GU_FIX, 0, 0x00000000);
                 break;
             case 1: // + Cd*(1 - srcA)
-                sceGuTexFunc(data->blendInfo.shade == GU_SMOOTH ? GU_TFX_MODULATE : GU_TFX_REPLACE, GU_TCC_RGBA);
                 sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_ALPHA, 0x00000000, 0);
                 break;
             default:
@@ -714,7 +698,8 @@ static int PSP_QueueSetViewport(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 
 static int PSP_QueueDrawPoints(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FPoint *points, int count)
 {
-    VertV *verts = (VertV *)SDL_AllocateRenderVertices(renderer, count * sizeof(VertV), 4, &cmd->data.draw.first);
+    VertCV *verts = (VertCV *)SDL_AllocateRenderVertices(renderer, count * sizeof(VertCV), 4, &cmd->data.draw.first);
+    uint32_t col = GU_ABGR(cmd->data.draw.a, cmd->data.draw.b, cmd->data.draw.g, cmd->data.draw.r);
     int i;
 
     if (!verts) {
@@ -727,6 +712,7 @@ static int PSP_QueueDrawPoints(SDL_Renderer *renderer, SDL_RenderCommand *cmd, c
         verts->x = points->x;
         verts->y = points->y;
         verts->z = 0.0f;
+        verts->col = col;
     }
 
     return 0;
@@ -819,7 +805,8 @@ static int PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL
 
 static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FRect *rects, int count)
 {
-    VertV *verts = (VertV *)SDL_AllocateRenderVertices(renderer, count * 2 * sizeof(VertV), 4, &cmd->data.draw.first);
+    VertCV *verts = (VertCV *)SDL_AllocateRenderVertices(renderer, count * 2 * sizeof(VertCV), 4, &cmd->data.draw.first);
+    uint32_t col = GU_ABGR(cmd->data.draw.a, cmd->data.draw.b, cmd->data.draw.g, cmd->data.draw.r);
     int i;
 
     if (verts == NULL) {
@@ -830,11 +817,14 @@ static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, co
         verts->x = rects->x;
         verts->y = rects->y;
         verts->z = 0.0f;
+        verts->col = col;
         verts++;
 
         verts->x = rects->x + rects->w;
         verts->y = rects->y + rects->h;
         verts->z = 0.0f;
+        verts->col = col;
+
         verts++;
     }
 
@@ -847,8 +837,9 @@ static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, co
 static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                          const SDL_Rect *srcrect, const SDL_FRect *dstrect)
 {
-    VertTV *verts;
+    VertTCV *verts;
     uint8_t verticesCount;
+    uint32_t col = GU_ABGR(cmd->data.draw.a, cmd->data.draw.b, cmd->data.draw.g, cmd->data.draw.r);
 
     SliceSize sliceSize, sliceDimension;
 
@@ -860,11 +851,11 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
         return -1;
 
     verticesCount = sliceDimension.width * sliceDimension.height * 2;
-    verts = (VertTV *)SDL_AllocateRenderVertices(renderer, verticesCount * sizeof(VertTV), 4, &cmd->data.draw.first);
+    verts = (VertTCV *)SDL_AllocateRenderVertices(renderer, verticesCount * sizeof(VertTCV), 4, &cmd->data.draw.first);
     if (verts == NULL)
         return -1;
 
-    fillSpriteVertices(verts, &sliceDimension, &sliceSize, srcrect, dstrect);
+    fillSpriteVertices(verts, &sliceDimension, &sliceSize, srcrect, dstrect, col);
 
     cmd->data.draw.count = verticesCount;
 
@@ -961,9 +952,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            const VertCV *verts = (VertCV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
-            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
+            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertCV));
 
             while (nextcmd) {
                 const SDL_RenderCommandType nextcmdtype = nextcmd->command;
@@ -975,16 +966,15 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
                 }
-                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertV));
+                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertCV));
                 count += nextcount;
                 finalcmd = nextcmd;
                 nextcmd = nextcmd->next;
             }
 
-            setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+                sceGuDrawArray(GU_POINTS, GU_VERTEX_32BITF | GU_COLOR_8888 | GU_TRANSFORM_2D, count, 0, verts);
             }
             postBlendMode(data, thisblend);
             cmd = finalcmd;
@@ -997,9 +987,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            const VertCV *verts = (VertCV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
-            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
+            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertCV));
             uint8_t gu_primitive = count > 2 ? GU_LINE_STRIP : GU_LINES;
 
             while (nextcmd) {
@@ -1008,23 +998,21 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 const uint8_t nextgu_primitive = nextcount > 2 ? GU_LINE_STRIP : GU_LINES;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
                 if (nextcmdtype != SDL_RENDERCMD_DRAW_LINES || 
-                    gu_primitive != GU_LINES ||
                     gu_primitive != nextgu_primitive ||
                     (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
                     (count + nextcount) > MAX_VERTICES ||
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
                 }
-                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertV));
+                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertCV));
                 count += nextcount;
                 finalcmd = nextcmd;
                 nextcmd = nextcmd->next;
             }
 
-            setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+                sceGuDrawArray(gu_primitive, GU_VERTEX_32BITF | GU_COLOR_8888 | GU_TRANSFORM_2D, count, 0, verts);
             }
             postBlendMode(data, thisblend);
             cmd = finalcmd;
@@ -1037,9 +1025,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            const VertCV *verts = (VertCV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
-            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
+            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertCV));
 
             while (nextcmd) {
                 const SDL_RenderCommandType nextcmdtype = nextcmd->command;
@@ -1051,16 +1039,15 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
                 }
-                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertV));
+                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertCV));
                 count += nextcount;
                 finalcmd = nextcmd;
                 nextcmd = nextcmd->next;
             }
 
-            setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+                sceGuDrawArray(GU_SPRITES, GU_VERTEX_32BITF | GU_COLOR_8888 | GU_TRANSFORM_2D, count, 0, verts);
             }
             postBlendMode(data, thisblend);
             cmd = finalcmd;
@@ -1076,7 +1063,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             const void *verts = (void *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
             const int passes = neededPassesForBlendMode(thisblend);
-            const size_t structSize = sizeof(VertTV);
+            const size_t structSize = sizeof(VertTCV);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * structSize);
             PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
             uint32_t tbw;
@@ -1112,10 +1099,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             sceGuTexFilter(psp_tex->filter, psp_tex->filter);
             sceGuEnable(GU_TEXTURE_2D);
             
-            setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+                sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
             }
             postBlendMode(data, thisblend);
             sceGuDisable(GU_TEXTURE_2D);
@@ -1177,7 +1163,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 sceGuEnable(GU_TEXTURE_2D);
             }
             
-            setShadeModel(data, GU_SMOOTH);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
                 sceGuDrawArray(GU_TRIANGLES, vtype, count, 0, verts);
@@ -1309,7 +1294,10 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceGuScissor(0, 0, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
     sceGuEnable(GU_SCISSOR_TEST);
     sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_STENCIL_TEST);
+    sceGuDisable(GU_BLEND);
     sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
+    sceGuShadeModel(GU_SMOOTH);
 
     g_packet_size = sceGuFinish();
     sceKernelDcacheWritebackRange(data->guList, g_packet_size);
