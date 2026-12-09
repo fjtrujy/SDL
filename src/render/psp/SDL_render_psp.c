@@ -42,6 +42,8 @@
  * for each draw, including texture, blend and scissor state. Clears also
  * reserve their in-list vertex storage.
  * The minimum capacity accommodates setup and a full-width fast clear. */
+#define GPU_LIST_CACHE_ALIGNMENT 64u
+#define GPU_LIST_STORAGE_BYTES ((PSP_GPU_LIST_SIZE_BYTES + GPU_LIST_CACHE_ALIGNMENT - 1) & ~(GPU_LIST_CACHE_ALIGNMENT - 1))
 #define GPU_LIST_END_BYTES (2 * sizeof(uint32_t))
 #define GPU_DRAW_BUDGET_BYTES (64 * sizeof(uint32_t))
 SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PSP_GPU_LIST_SIZE_BYTES % 16 == 0);
@@ -66,18 +68,33 @@ typedef struct
 
 typedef struct
 {
-    uint32_t __attribute__((aligned(16))) guList[PSP_GPU_LIST_SIZE_BYTES / sizeof(uint32_t)];
+    const void *address;
+    Uint32 width, height, pitch;
+    int format, swizzled, filter;
+    SDL_bool valid;
+} PSP_TextureState;
+
+
+typedef struct
+{
+    Uint8 guListStorage[GPU_LIST_STORAGE_BYTES + GPU_LIST_CACHE_ALIGNMENT - 1];
+    void *guList;
     void *frontbuffer;               /**< main screen buffer */
     void *backbuffer;                /**< buffer presented to display */
+    SDL_bool texture_enabled;
     PSP_BlendInfo blendInfo;         /**< current blend info */
     PSP_DrawstateCache drawstate;
     SDL_Texture *bound_target;
+    SDL_bool target_dirty;
+    SDL_bool screen_drawbuffer;
     size_t target_capacity;
     Uint64 texture_clock;
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
     SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
+    void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
+    size_t modulation_used;
 } PSP_RenderData;
 
 typedef enum
@@ -491,7 +508,6 @@ static inline int prepareTextureForDownload(SDL_Texture *texture)
 
 static int startGPUList(PSP_RenderData *data)
 {
-    sceKernelDcacheWritebackRange(data->guList, sizeof(data->guList));
     if (sceGuStart(GU_DIRECT, data->guList) < 0) {
         return SDL_SetError("Couldn't start PSP GPU list");
     }
@@ -505,10 +521,11 @@ static int finishAndSyncGPUList(PSP_RenderData *data)
     if (g_packet_size < 0 || result < 0) {
         return SDL_SetError("Couldn't finish PSP GPU list");
     }
-    SDL_assert((size_t)g_packet_size <= sizeof(data->guList));
-    if ((size_t)g_packet_size > sizeof(data->guList)) {
+    SDL_assert((size_t)g_packet_size <= PSP_GPU_LIST_SIZE_BYTES);
+    if ((size_t)g_packet_size > PSP_GPU_LIST_SIZE_BYTES) {
         return SDL_SetError("PSP GPU list exceeded its capacity");
     }
+    data->modulation_used = 0;
     return 0;
 }
 
@@ -517,7 +534,7 @@ static int finishAndSyncGPUList(PSP_RenderData *data)
 static int reserveGPUListSpace(PSP_RenderData *data, size_t bytes)
 {
     size_t used = (size_t)sceGuCheckList();
-    const size_t capacity = sizeof(data->guList);
+    const size_t capacity = PSP_GPU_LIST_SIZE_BYTES;
 
     if (used <= capacity && bytes + GPU_LIST_END_BYTES <= capacity - used) {
         return 0;
@@ -712,28 +729,35 @@ static void PSP_SetTextureScaleMode(SDL_Renderer *renderer, SDL_Texture *texture
     psp_tex->filter = guScaleMode;
 }
 
-static int bindRenderTarget(PSP_RenderData *data, SDL_Texture *texture)
+/* Change the logical target immediately, but emit the framebuffer state
+ * in the next render list. The previous SDL queue is already synchronized. */
+static void selectRenderTarget(PSP_RenderData *data, SDL_Texture *texture)
 {
-    if (startGPUList(data) < 0) {
-        return -1;
-    }
     if (texture) {
         PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
-        sceGuDrawBuffer(psp_tex->format, vrelptr(psp_tex->data), psp_tex->width);
         data->drawstate.drawablew = texture->w;
         data->drawstate.drawableh = texture->h;
         touchTexture(data, psp_tex);
     } else {
-        sceGuDrawBuffer(data->drawBufferFormat, vrelptr(data->frontbuffer), PSP_FRAME_BUFFER_WIDTH);
         data->drawstate.drawablew = PSP_SCREEN_WIDTH;
         data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
     }
     data->drawstate.dirty = SDL_TRUE;
-    if (finishAndSyncGPUList(data) < 0) {
-        return -1;
-    }
     data->bound_target = texture;
-    return 0;
+    data->target_dirty = SDL_TRUE;
+}
+
+static void emitRenderTarget(PSP_RenderData *data, SDL_Texture *texture)
+{
+    /* sceGuDrawBuffer also updates the GU clear format. DrawBufferList
+     * alone would leave sceGuClear using the wrong pixel format. */
+    if (texture) {
+        PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
+        sceGuDrawBuffer(psp_tex->format, vrelptr(psp_tex->data), psp_tex->width);
+    } else {
+        sceGuDrawBuffer(data->drawBufferFormat, vrelptr(data->frontbuffer), PSP_FRAME_BUFFER_WIDTH);
+    }
+    data->screen_drawbuffer = texture == NULL;
 }
 
 static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
@@ -745,11 +769,9 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         /* SDL has already assigned renderer->target. Restore the actual
          * binding on failure, including when the old target was evicted. */
         if (previous && !textureInVRAM(previous->driverdata)) {
-            if (makeTargetResident(renderer, previous) < 0 ||
-                bindRenderTarget(data, previous) < 0) {
+            if (makeTargetResident(renderer, previous) < 0) {
                 /* If even recovery allocation fails, the screen is the
                  * only target whose storage is guaranteed to remain valid. */
-                bindRenderTarget(data, NULL);
                 previous = NULL;
                 renderer->viewport = renderer->viewport_backup;
                 renderer->clip_rect = renderer->clip_rect_backup;
@@ -758,14 +780,13 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
                 renderer->logical_w = renderer->logical_w_backup;
                 renderer->logical_h = renderer->logical_h_backup;
             }
+            /* Even successful rollback may have relocated the old target. */
+            selectRenderTarget(data, previous);
         }
         renderer->target = previous;
         return SDL_OutOfMemory();
     }
-    if (bindRenderTarget(data, texture) < 0) {
-        renderer->target = data->bound_target;
-        return -1;
-    }
+    selectRenderTarget(data, texture);
     return 0;
 }
 
@@ -774,15 +795,20 @@ static int PSP_QueueSetViewport(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
     return 0; /* nothing to do in this backend. */
 }
 
-static void *allocateVertices(SDL_Renderer *renderer, size_t count, size_t stride, size_t *offset)
+SDL_FORCE_INLINE void *allocateVertices(SDL_Renderer *renderer, size_t count, size_t stride, size_t *offset)
 {
     size_t bytes;
     /* SDL_AllocateRenderVertices grows its backing buffer by doubling.
-     * Keep the request below the largest representable power of two. */
-    const size_t limit = SDL_SIZE_MAX / 2 + 1;
-    if (SDL_size_mul_overflow(count, stride, &bytes) ||
-        renderer->vertex_data_used > limit - 4 ||
-        bytes > limit - 4 - renderer->vertex_data_used) {
+     * Reserve alignment space and bound the count before multiplication.
+     * All callers use a constant, nonzero vertex stride, so the division
+     * is folded at compile time. */
+    const size_t limit = SDL_SIZE_MAX / 2 + 1 - 4;
+    if (count > limit / stride) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    bytes = count * stride;
+    if (renderer->vertex_data_used > limit - bytes) {
         SDL_OutOfMemory();
         return NULL;
     }
@@ -897,7 +923,8 @@ static int PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL
 static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FRect *rects, int count)
 {
     const size_t verticesCount = (size_t)count * 2;
-    VertV *verts = (VertV *)allocateVertices(renderer, verticesCount, sizeof(VertV), &cmd->data.draw.first);
+    VertCV *verts = (VertCV *)allocateVertices(renderer, verticesCount, sizeof(VertCV), &cmd->data.draw.first);
+    const Uint32 color = GU_RGBA(cmd->data.draw.r, cmd->data.draw.g, cmd->data.draw.b, cmd->data.draw.a);
     int i;
 
     if (verts == NULL) {
@@ -905,11 +932,13 @@ static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, co
     }
 
     for (i = 0; i < count; i++, rects++) {
+        verts->col = color;
         verts->x = rects->x;
         verts->y = rects->y;
         verts->z = 0.0f;
         verts++;
 
+        verts->col = color;
         verts->x = rects->x + rects->w;
         verts->y = rects->y + rects->h;
         verts->z = 0.0f;
@@ -1105,14 +1134,216 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
     return 0;
 }
 
+/* GU state is shared by consecutive draws, including list rollovers.
+ * Re-establish the image on the first sample of every SDL queue: texture
+ * storage and contents may change between queues. */
+static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
+                        const PSP_Texture *texture)
+{
+    const int swizzled = textureIsSwizzled(texture);
+    const Uint32 pitch = swizzled ? texture->swizzledWidth : texture->width;
+    const SDL_bool mode_changed = !state->valid || state->format != texture->format ||
+                                  state->swizzled != swizzled;
+    const SDL_bool image_changed = !state->valid || state->address != texture->data ||
+                                   state->width != texture->textureWidth ||
+                                   state->height != texture->textureHeight || state->pitch != pitch;
+    if (mode_changed) {
+        sceGuTexMode(texture->format, 0, 0, swizzled);
+        state->format = texture->format;
+        state->swizzled = swizzled;
+    }
+    if (image_changed) {
+        sceGuTexImage(0, texture->textureWidth, texture->textureHeight, pitch, texture->data);
+        state->address = texture->data;
+        state->width = texture->textureWidth;
+        state->height = texture->textureHeight;
+        state->pitch = pitch;
+    } else if (!mode_changed) {
+        /* Both TexMode and TexImage implicitly flush. Preserve at least
+         * one invalidation per textured batch, even for an unchanged bind. */
+        sceGuTexFlush();
+    }
+    if (!state->valid || state->filter != texture->filter) {
+        sceGuTexFilter(texture->filter, texture->filter);
+        state->filter = texture->filter;
+    }
+    state->valid = SDL_TRUE;
+    if (!data->texture_enabled) {
+        sceGuEnable(GU_TEXTURE_2D);
+        data->texture_enabled = SDL_TRUE;
+    }
+}
+
+static inline void disableTexture(PSP_RenderData *data)
+{
+    if (data->texture_enabled) {
+        sceGuDisable(GU_TEXTURE_2D);
+        data->texture_enabled = SDL_FALSE;
+    }
+}
+
+
+#ifndef PSP_MODULATION_SCRATCH_VERTICES
+#define PSP_MODULATION_SCRATCH_VERTICES 2048
+#endif
+#define PSP_MODULATION_BATCH_VERTICES 256
+/* Conversion is only profitable for dense color changes. */
+#define PSP_MODULATION_MAX_INITIAL_VERTICES 4
+#define PSP_MODULATION_MIN_TRANSITIONS 3
+SDL_COMPILE_TIME_ASSERT(psp_modulation_scratch_vertices, PSP_MODULATION_SCRATCH_VERTICES >= 2 && PSP_MODULATION_SCRATCH_VERTICES <= 65534 && PSP_MODULATION_SCRATCH_VERTICES % 2 == 0);
+
+/* Cheap bounded lookahead: reject short or sparse runs before the cold
+ * converter. A prefix consists of at least four compatible color groups. */
+SDL_FORCE_INLINE SDL_bool modulationPrefix(const SDL_RenderCommand *first,
+                                           SDL_RenderCommand **last, size_t *vertex_count)
+{
+    SDL_RenderCommand *end = *last;
+    SDL_RenderCommand *next = end->next;
+    size_t count = *vertex_count;
+    size_t group_count = count;
+    unsigned transitions = 0;
+
+    while (next) {
+        SDL_RenderCommand *candidate = next;
+        const SDL_bool changed = candidate->command == SDL_RENDERCMD_SETDRAWCOLOR;
+        if (changed) {
+            candidate = candidate->next;
+        }
+        if (!candidate || candidate->command != SDL_RENDERCMD_COPY ||
+            candidate->data.draw.texture != first->data.draw.texture ||
+            candidate->data.draw.blend != first->data.draw.blend ||
+            candidate->data.draw.first != first->data.draw.first + count * sizeof(VertTV)) {
+            return SDL_FALSE;
+        }
+        if (changed) {
+            ++transitions;
+            group_count = 0;
+        }
+        if (candidate->data.draw.count > PSP_MODULATION_MAX_INITIAL_VERTICES - group_count) {
+            return SDL_FALSE;
+        }
+        group_count += candidate->data.draw.count;
+        count += candidate->data.draw.count;
+        end = candidate;
+        if (transitions == PSP_MODULATION_MIN_TRANSITIONS) {
+            *last = end;
+            *vertex_count = count;
+            return SDL_TRUE;
+        }
+        next = end->next;
+    }
+    return SDL_FALSE;
+}
+
+/* Only called after a compatible dense prefix is established.
+ * Do not change the command stream until a usable expansion is available. */
+static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData *data,
+                                     SDL_RenderCommand *first, SDL_RenderCommand **last,
+                                     size_t *vertex_count, const Uint8 *vertices)
+{
+    SDL_RenderCommand *end = *last;
+    SDL_RenderCommand *next = end->next;
+    const size_t initial_count = *vertex_count;
+    size_t count = initial_count;
+    size_t transitions = PSP_MODULATION_MIN_TRANSITIONS;
+    size_t limit = PSP_MODULATION_SCRATCH_VERTICES;
+    VertTCV *dest;
+    SDL_RenderCommand *draw;
+    const float dx = (float)data->drawstate.viewport.x;
+    const float dy = (float)data->drawstate.viewport.y;
+    VertTCV *out;
+    const size_t first_offset = first->data.draw.first;
+
+    limit = SDL_min(limit - data->modulation_used, PSP_MODULATION_BATCH_VERTICES);
+    if (count > limit) {
+        return NULL;
+    }
+    while (next) {
+        SDL_RenderCommand *candidate = next;
+        const SDL_bool changed = candidate->command == SDL_RENDERCMD_SETDRAWCOLOR;
+        if (changed) {
+            candidate = candidate->next;
+        }
+        if (!candidate || candidate->command != SDL_RENDERCMD_COPY ||
+            candidate->data.draw.texture != first->data.draw.texture ||
+            candidate->data.draw.blend != first->data.draw.blend ||
+            candidate->data.draw.first != first_offset + count * sizeof(VertTV) ||
+            candidate->data.draw.count > limit - count) {
+            break;
+        }
+        count += candidate->data.draw.count;
+        transitions += changed;
+        end = candidate;
+        next = end->next;
+    }
+    if (transitions < PSP_MODULATION_MIN_TRANSITIONS ||
+        count > PSP_MODULATION_MAX_INITIAL_VERTICES * (transitions + 1)) {
+        return NULL;
+    }
+
+    if (!data->modulation_vertices) {
+        data->modulation_vertices = SDL_malloc(PSP_MODULATION_SCRATCH_VERTICES * sizeof(*dest));
+        if (!data->modulation_vertices) {
+            return NULL;
+        }
+    }
+    dest = (VertTCV *)data->modulation_vertices + data->modulation_used;
+    data->modulation_used += count;
+    draw = first;
+    out = __builtin_assume_aligned(dest, 4);
+    for (;;) {
+        const VertTV *src = __builtin_assume_aligned(vertices + draw->data.draw.first, 4);
+        const VertTV *stop = src + draw->data.draw.count;
+        const Uint32 color = GU_RGBA(draw->data.draw.r, draw->data.draw.g, draw->data.draw.b, draw->data.draw.a);
+        if (dx != 0.0f || dy != 0.0f) {
+            for (; src != stop; ++src, ++out) {
+                out->u = src->u;
+                out->v = src->v;
+                out->col = color;
+                out->x = src->x + dx;
+                out->y = src->y + dy;
+                out->z = src->z;
+            }
+        } else {
+            for (; src != stop; ++src, ++out) {
+                out->u = src->u;
+                out->v = src->v;
+                out->col = color;
+                out->x = src->x;
+                out->y = src->y;
+                out->z = src->z;
+            }
+        }
+        if (draw == end) {
+            break;
+        }
+        draw = draw->next;
+        if (draw->command == SDL_RENDERCMD_SETDRAWCOLOR) {
+            draw = draw->next;
+        }
+    }
+    sceKernelDcacheWritebackRange(dest, count * sizeof(*dest));
+    *last = end;
+    *vertex_count = count;
+    return dest;
+}
+
+
 static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+    PSP_TextureState texture_state = { 0 };
 
     ++data->submission_id;
     sceKernelDcacheWritebackRange(vertices, vertsize);
     if (startGPUList(data) < 0) {
         return -1;
+    }
+    if (data->target_dirty) {
+        /* Five GE words from sceGuDrawBuffer; fits in a fresh list
+         * before the per-command reservations below. */
+        emitRenderTarget(data, data->bound_target);
+        data->target_dirty = SDL_FALSE;
     }
 
     while (cmd) {
@@ -1161,6 +1392,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         }
         case SDL_RENDERCMD_CLEAR:
         {
+            disableTexture(data);
             PSP_RenderClear(renderer, cmd);
             break;
         }
@@ -1196,6 +1428,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
+            disableTexture(data);
             if (drawVertices(data, GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
                 return -1;
             }
@@ -1239,6 +1472,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
+            disableTexture(data);
             if (drawVertices(data, gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
                 return -1;
             }
@@ -1250,42 +1484,60 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         {
             SDL_RenderCommand *finalcmd = cmd;
             SDL_RenderCommand *nextcmd = cmd->next;
+            SDL_RenderCommand *lastcolor = NULL;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
-            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
+            VertCV *verts = (VertCV *)(vertices + cmd->data.draw.first);
+            void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertCV));
 
+            /* Draw color is part of each vertex. Merge across color
+             * commands only when the following rectangle is compatible. */
             while (nextcmd) {
-                const SDL_RenderCommandType nextcmdtype = nextcmd->command;
-                const size_t nextcount = nextcmd->data.draw.count;
-                const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
-                if (nextcmdtype != SDL_RENDERCMD_FILL_RECTS || 
-                    (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
-                    (count + nextcount) > MAX_VERTICES ||
-                    nextblend != thisblend) {
-                    break; /* can't go any further on this draw call */
+                SDL_RenderCommand *colorcmd = NULL;
+                SDL_RenderCommand *drawcmd = nextcmd;
+                if (drawcmd->command == SDL_RENDERCMD_SETDRAWCOLOR) {
+                    colorcmd = drawcmd;
+                    drawcmd = drawcmd->next;
                 }
-                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * sizeof(VertV));
-                count += nextcount;
-                finalcmd = nextcmd;
-                nextcmd = nextcmd->next;
+                if (!drawcmd || drawcmd->command != SDL_RENDERCMD_FILL_RECTS ||
+                    (vertices + drawcmd->data.draw.first) != expectedNextVerts ||
+                    count > MAX_VERTICES || drawcmd->data.draw.count > MAX_VERTICES - count ||
+                    drawcmd->data.draw.blend != thisblend) {
+                    break;
+                }
+                if (colorcmd) {
+                    lastcolor = colorcmd;
+                }
+                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + drawcmd->data.draw.count * sizeof(VertCV));
+                count += drawcmd->data.draw.count;
+                finalcmd = drawcmd;
+                nextcmd = finalcmd->next;
             }
 
-            if (!PSP_SetDrawState(data)) {
-                cmd = finalcmd;
-                break;
+            if (PSP_SetDrawState(data)) {
+                PSP_OffsetVertCV(&data->drawstate, verts, count);
+                setShadeModel(data, GU_FLAT);
+                setBlendMode(data, thisblend);
+                disableTexture(data);
+                if (drawVertices(data, GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                    return -1;
+                }
             }
-            PSP_OffsetVertV(&data->drawstate, verts, count);
-            setShadeModel(data, GU_FLAT);
-            setBlendMode(data, thisblend);
-            if (drawVertices(data, GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
-                return -1;
+
+            /* Preserve material color for subsequent non-colored draws,
+             * including when the rectangle batch was clipped away. */
+            if (lastcolor) {
+                if (reserveGPUListSpace(data, 4 * sizeof(uint32_t)) < 0) {
+                    return -1;
+                }
+                PSP_RenderSetDrawColor(renderer, lastcolor);
             }
             cmd = finalcmd;
 
             break;
         }
         case SDL_RENDERCMD_COPY:
+
         {
             SDL_Texture *texture = cmd->data.draw.texture;
             SDL_RenderCommand *finalcmd = cmd;
@@ -1296,8 +1548,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             const size_t structSize = sizeof(VertTV);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * structSize);
             PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
-            uint32_t tbw;
-            void *twp;
 
             while (nextcmd) {
                 const SDL_Texture *nexttexture = nextcmd->data.draw.texture;
@@ -1323,23 +1573,43 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 cmd = finalcmd;
                 break;
             }
+            if (count <= PSP_MODULATION_MAX_INITIAL_VERTICES && nextcmd &&
+                nextcmd->command == SDL_RENDERCMD_SETDRAWCOLOR &&
+                data->modulation_used <= PSP_MODULATION_SCRATCH_VERTICES - 2 * (PSP_MODULATION_MIN_TRANSITIONS + 1)) {
+                SDL_RenderCommand *expanded_last = finalcmd;
+                size_t expanded_count = count;
+                VertTCV *colored = NULL;
+                if (modulationPrefix(cmd, &expanded_last, &expanded_count)) {
+                    colored = expandModulatedSprites(data, cmd, &expanded_last, &expanded_count, vertices);
+                }
+                if (colored) {
+                    count = expanded_count;
+                    finalcmd = expanded_last;
+                    prepareTextureForUpload(renderer, texture);
+                    bindTexture(data, &texture_state, psp_tex);
+                    setShadeModel(data, GU_FLAT);
+                    setBlendMode(data, thisblend);
+                    if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, colored, sizeof(*colored)) < 0) {
+                        return -1;
+                    }
+                    if (reserveGPUListSpace(data, 4 * sizeof(uint32_t)) < 0) {
+                        return -1;
+                    }
+                    sceGuColor(GU_RGBA(finalcmd->data.draw.r, finalcmd->data.draw.g, finalcmd->data.draw.b, finalcmd->data.draw.a));
+                    cmd = finalcmd;
+                    break;
+                }
+            }
             PSP_OffsetVertTV(&data->drawstate, verts, count);
             prepareTextureForUpload(renderer, texture);
 
-            tbw = textureIsSwizzled(psp_tex) ? psp_tex->swizzledWidth : psp_tex->width;
-            twp = psp_tex->data;
-
-            sceGuTexMode(psp_tex->format, 0, 0, textureIsSwizzled(psp_tex));
-            sceGuTexImage(0, psp_tex->textureWidth, psp_tex->textureHeight, tbw, twp);
-            sceGuTexFilter(psp_tex->filter, psp_tex->filter);
-            sceGuEnable(GU_TEXTURE_2D);
+            bindTexture(data, &texture_state, psp_tex);
             
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
             if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
                 return -1;
             }
-            sceGuDisable(GU_TEXTURE_2D);
 
             cmd = finalcmd;
             
@@ -1386,21 +1656,14 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 break;
             }
             if (texture != NULL) {
-                uint32_t tbw;
-                void *twp;
                 PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
                 PSP_OffsetVertTCV(&data->drawstate, (VertTCV *)verts, count);
                 prepareTextureForUpload(renderer, texture);
 
-                tbw = textureIsSwizzled(psp_tex) ? psp_tex->swizzledWidth : psp_tex->width;
-                twp = psp_tex->data;
-
-                sceGuTexMode(psp_tex->format, 0, 0, textureIsSwizzled(psp_tex));
-                sceGuTexImage(0, psp_tex->textureWidth, psp_tex->textureHeight, tbw, twp);
-                sceGuTexFilter(psp_tex->filter, psp_tex->filter);
-                sceGuEnable(GU_TEXTURE_2D);
+                bindTexture(data, &texture_state, psp_tex);
             } else {
+                disableTexture(data);
                 PSP_OffsetVertCV(&data->drawstate, (VertCV *)verts, count);
             }
             
@@ -1410,9 +1673,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 return -1;
             }
 
-            if (texture != NULL) {
-                sceGuDisable(GU_TEXTURE_2D);
-            }
             cmd = finalcmd;
 
             break;
@@ -1423,6 +1683,12 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         cmd = cmd->next;
     }
 
+    if (data->texture_enabled) {
+        if (reserveGPUListSpace(data, sizeof(uint32_t)) < 0) {
+            return -1;
+        }
+        disableTexture(data);
+    }
     return finishAndSyncGPUList(data);
 }
 
@@ -1435,6 +1701,21 @@ static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
 static int PSP_RenderPresent(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+
+    /* GU swap uses its cached framebuffer pointer and format. Restore
+     * the screen before swapping even if the last queue drew to a target
+     * and no subsequent screen commands were queued. */
+    if (!data->screen_drawbuffer) {
+        if (startGPUList(data) < 0) {
+            return -1;
+        }
+        emitRenderTarget(data, NULL);
+        if (finishAndSyncGPUList(data) < 0) {
+            return -1;
+        }
+        data->target_dirty = data->bound_target != NULL;
+        data->drawstate.dirty = SDL_TRUE;
+    }
 
     if (((data->vsync == 2) && (data->vblank_not_reached)) || // Dynamic
         (data->vsync == 1)) {                                 // Normal VSync
@@ -1482,6 +1763,7 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
         sceGuTerm();
         vfree(data->backbuffer);
         vfree(data->frontbuffer);
+        SDL_free(data->modulation_vertices);
 
         SDL_free(data);
     }
@@ -1499,7 +1781,6 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
 {
     PSP_RenderData *data;
     uint32_t bufferSize = 0;
-    int32_t g_packet_size;
     SDL_bool dynamicVsync;
 
     data = (PSP_RenderData *)SDL_calloc(1, sizeof(*data));
@@ -1508,10 +1789,17 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
         return SDL_OutOfMemory();
     }
 
+    /* GU builds its list through the uncached alias. Isolate the list
+     * from cached renderer fields and clean the allocation once, before
+     * any uncached writes. Never access the list through its cached alias. */
+    data->guList = (void *)(((uintptr_t)data->guListStorage + GPU_LIST_CACHE_ALIGNMENT - 1) & ~(uintptr_t)(GPU_LIST_CACHE_ALIGNMENT - 1));
+    sceKernelDcacheWritebackInvalidateRange(data->guList, GPU_LIST_STORAGE_BYTES);
+
     // flush cache so that no stray data remains
     sceKernelDcacheWritebackAll();
 
     data->drawBufferFormat = pixelFormatToPSPFMT(SDL_GetWindowPixelFormat(window));
+    data->screen_drawbuffer = SDL_TRUE;
     data->drawstate.drawablew = PSP_SCREEN_WIDTH;
     data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
     data->drawstate.viewport.w = PSP_SCREEN_WIDTH;
@@ -1543,6 +1831,7 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceGuViewport(2048, 2048, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
 
     sceGuDisable(GU_DEPTH_TEST);
+    sceGuDisable(GU_TEXTURE_2D);
 
     sceGuScissor(0, 0, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
     sceGuEnable(GU_SCISSOR_TEST);
@@ -1554,8 +1843,7 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     data->blendInfo.mode = SDL_BLENDMODE_INVALID;
     sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 
-    g_packet_size = sceGuFinish();
-    sceKernelDcacheWritebackRange(data->guList, g_packet_size);
+    sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 
     sceDisplayWaitVblankStart();
