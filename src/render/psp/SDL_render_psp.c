@@ -38,6 +38,13 @@
 #define PSP_GPU_LIST_SIZE_BYTES (128 * 1024)
 #endif
 
+/* Allow a conservative synchronous build without changing SDL's API. */
+#ifndef PSP_ASYNC_TARGET_TRANSITIONS
+#define PSP_ASYNC_TARGET_TRANSITIONS 1
+#endif
+
+#define PSP_MAX_RETAINED_VERTEX_BYTES (256u * 1024u)
+
 /* Leave room for FINISH and END. Reserve 64 GE words conservatively
  * for each draw, including texture, blend and scissor state. Clears also
  * reserve their in-list vertex storage.
@@ -105,11 +112,8 @@ typedef struct
     SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
-    SDL_bool experiment_async;
-    SDL_bool experiment_enabled;
-    unsigned async_submits, async_waits, budget_fallbacks, migration_waits;
+    SDL_bool defer_target_flush;
     PSP_ListState list_state;
-    SDL_bool deferred_list;
     void *retained_vertices;
     size_t retained_allocation;
     PSP_Texture *retired_textures;
@@ -183,7 +187,7 @@ static void releaseRetiredTexture(PSP_Texture *texture)
     SDL_free(texture);
 }
 
-/* Private P3 experiment: at most one finished but unretired list.
+/* At most one finished but unretired list.
  * retained_vertices is GPU-owned until a successful global GE fence,
  * then becomes a CPU-owned spare allocation. */
 static int waitPendingGPUList(PSP_RenderData *data)
@@ -194,10 +198,6 @@ static int waitPendingGPUList(PSP_RenderData *data)
     if (data->list_state == PSP_LIST_SUBMITTED) {
         if (sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE) < 0) {
             return SDL_SetError("Couldn't retire PSP GPU list");
-        }
-        if (data->deferred_list) {
-            ++data->async_waits;
-            data->deferred_list = SDL_FALSE;
         }
         data->list_state = PSP_LIST_IDLE;
         data->modulation_used = 0;
@@ -853,9 +853,6 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
     /* Resident targets require only a logical state change. Migration
      * may copy or evict storage referenced by the previous list. */
     if (texture && !textureInVRAM(texture->driverdata)) {
-        if (data->list_state != PSP_LIST_IDLE) {
-            ++data->migration_waits;
-        }
         if (waitPendingGPUList(data) < 0) {
             renderer->target = previous;
             return -1;
@@ -1869,16 +1866,8 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         }
         disableTexture(data);
     }
-    if (data->experiment_async && renderer->vertex_data_allocation <= 256u * 1024u) {
-        int rc = finishGPUList(data);
-        if (rc == 0) {
-            ++data->async_submits;
-            data->deferred_list = SDL_TRUE;
-        }
-        return rc;
-    }
-    if (data->experiment_async) {
-        ++data->budget_fallbacks;
+    if (data->defer_target_flush && renderer->vertex_data_allocation <= PSP_MAX_RETAINED_VERTEX_BYTES) {
+        return finishGPUList(data);
     }
     return finishAndSyncGPUList(data);
 }
@@ -1917,53 +1906,23 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
     return rc;
 }
 
-/* Private core hooks: only the target-switch flush may defer its wait.
+/* Internal renderer hooks: only the target-switch flush may defer its wait.
  * Match the backend callback, not a user-visible renderer name. */
-void PSP_ExperimentPrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
+void SDL_PSP_PrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
 {
     if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
         PSP_RenderData *data = renderer->driverdata;
-        data->experiment_async = prepare && data->experiment_enabled && renderer->batching &&
-                                 (!texture || textureInVRAM(texture->driverdata));
+        data->defer_target_flush = PSP_ASYNC_TARGET_TRANSITIONS && prepare && renderer->batching &&
+                                   (!texture || textureInVRAM(texture->driverdata));
     }
 }
 
-int PSP_ExperimentDrain(SDL_Renderer *renderer)
+int SDL_PSP_WaitForRender(SDL_Renderer *renderer)
 {
     if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
         return waitPendingGPUList(renderer->driverdata);
     }
     return 0;
-}
-
-void PSP_ExperimentSelectTargetAsync(SDL_Renderer *renderer, int enabled)
-{
-    PSP_RenderData *data = renderer->driverdata;
-    data->experiment_enabled = enabled ? SDL_TRUE : SDL_FALSE;
-}
-
-void PSP_ExperimentCounters(SDL_Renderer *renderer, unsigned *out)
-{
-    PSP_RenderData *data = renderer->driverdata;
-    out[0] = data->async_submits;
-    out[1] = data->async_waits;
-    out[2] = data->budget_fallbacks;
-    out[3] = data->migration_waits;
-    out[4] = data->list_state != PSP_LIST_IDLE;
-    out[5] = renderer->vertex_data_allocation;
-    out[6] = data->retained_allocation;
-}
-
-
-int PSP_ExperimentWait(SDL_Renderer *renderer)
-{
-    return waitPendingGPUList(renderer->driverdata);
-}
-
-int PSP_ExperimentPoll(SDL_Renderer *renderer)
-{
-    PSP_RenderData *data = renderer->driverdata;
-    return data->list_state == PSP_LIST_SUBMITTED ? sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) : 0;
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,

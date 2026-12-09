@@ -29,6 +29,10 @@
 #include "software/SDL_render_sw_c.h"
 #include "../video/SDL_pixels_c.h"
 
+#if SDL_VIDEO_RENDER_PSP
+#include "psp/SDL_render_psp.h"
+#endif
+
 #if defined(__loongarch__)
 #if SDL_VIDEO_OPENGL
 #include "SDL_opengl.h"
@@ -246,11 +250,6 @@ static SDL_INLINE void DebugLogRenderCommands(const SDL_RenderCommand *cmd)
 #endif
 }
 
-#if SDL_VIDEO_RENDER_PSP
-extern void PSP_ExperimentPrepareTargetFlush(SDL_Renderer *, SDL_Texture *, SDL_bool);
-extern int PSP_ExperimentDrain(SDL_Renderer *);
-#endif
-
 static int FlushRenderCommands(SDL_Renderer *renderer)
 {
     int retval;
@@ -303,7 +302,7 @@ int SDL_RenderFlush(SDL_Renderer *renderer)
     if (rc < 0) {
         return rc;
     }
-    return PSP_ExperimentDrain(renderer);
+    return SDL_PSP_WaitForRender(renderer);
 #else
     return FlushRenderCommands(renderer);
 #endif
@@ -2310,9 +2309,9 @@ int SDL_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
 #if SDL_VIDEO_RENDER_PSP
     {
         int rc;
-        PSP_ExperimentPrepareTargetFlush(renderer, texture, SDL_TRUE);
+        SDL_PSP_PrepareTargetFlush(renderer, texture, SDL_TRUE);
         rc = FlushRenderCommands(renderer);
-        PSP_ExperimentPrepareTargetFlush(renderer, texture, SDL_FALSE);
+        SDL_PSP_PrepareTargetFlush(renderer, texture, SDL_FALSE);
         if (rc < 0) {
             return rc;
         }
