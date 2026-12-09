@@ -75,6 +75,8 @@ typedef struct
 } PSP_TextureState;
 
 
+typedef struct PSP_Texture PSP_Texture;
+
 typedef struct
 {
     Uint8 guListStorage[GPU_LIST_STORAGE_BYTES + GPU_LIST_CACHE_ALIGNMENT - 1];
@@ -95,6 +97,13 @@ typedef struct
     SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
+    SDL_bool experiment_async;
+    SDL_bool experiment_enabled;
+    unsigned async_submits, async_waits, budget_fallbacks, migration_waits;
+    SDL_bool pending_list;
+    void *retained_vertices;
+    size_t retained_allocation;
+    PSP_Texture *retired_textures;
 } PSP_RenderData;
 
 typedef enum
@@ -105,8 +114,9 @@ typedef enum
     PSP_TEXTURE_VRAM_SWIZZLED
 } PSP_TextureStorage;
 
-typedef struct
+struct PSP_Texture
 {
+    PSP_Texture *retired_next;
     void *data;              /**< Sole owned allocation, in the layout described by storage. */
     PSP_TextureStorage storage;
     Uint64 last_used;
@@ -124,7 +134,7 @@ typedef struct
     uint32_t swizzledSize;   /**< Swizzled image size in bytes. */
     uint8_t format;          /**< Image format - one of ::pgePixelFormat. */
     uint8_t filter;          /**< Image filter - one of GU_NEAREST or GU_LINEAR. */
-} PSP_Texture;
+};
 
 typedef struct
 {
@@ -150,6 +160,42 @@ typedef struct
     float x, y, z;
 } __attribute__((packed)) VertTV;
 
+/* SDL_DestroyTexture is void and the SDL core frees the texture object
+ * even if its GE fence fails. Keep the independent backend allocation
+ * alive without allocating a new retirement node. */
+static void releaseRetiredTexture(PSP_Texture *texture)
+{
+    if (texture->storage == PSP_TEXTURE_VRAM_LINEAR ||
+        texture->storage == PSP_TEXTURE_VRAM_SWIZZLED) {
+        vfree(texture->data);
+    } else {
+        SDL_free(texture->data);
+    }
+    SDL_free(texture);
+}
+
+/* Private P3 experiment: at most one finished but unretired list.
+ * retained_vertices is GPU-owned until a successful global GE fence,
+ * then becomes a CPU-owned spare allocation. */
+static int waitPendingGPUList(PSP_RenderData *data)
+{
+    if (data->pending_list) {
+        if (sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE) < 0) {
+            return SDL_SetError("Couldn't retire PSP GPU list");
+        }
+        ++data->async_waits;
+        data->pending_list = SDL_FALSE;
+        data->modulation_used = 0;
+        while (data->retired_textures) {
+            PSP_Texture *texture = data->retired_textures;
+            data->retired_textures = texture->retired_next;
+            releaseRetiredTexture(texture);
+        }
+    }
+    return 0;
+}
+
+
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void **out)
 {
     PSP_RenderData *rd;
@@ -157,6 +203,9 @@ int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void 
         return -1;
     }
     rd = r->driverdata;
+    if (waitPendingGPUList(rd) < 0) {
+        return -1;
+    }
     switch (which) {
     case SDL_PSP_RENDERPROPS_FRONTBUFFER:
         *out = rd->frontbuffer;
@@ -508,6 +557,9 @@ static inline int prepareTextureForDownload(SDL_Texture *texture)
 
 static int startGPUList(PSP_RenderData *data)
 {
+    if (waitPendingGPUList(data) < 0) {
+        return -1;
+    }
     if (sceGuStart(GU_DIRECT, data->guList) < 0) {
         return SDL_SetError("Couldn't start PSP GPU list");
     }
@@ -665,6 +717,10 @@ static int PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
 {
     PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
+    if (waitPendingGPUList(renderer->driverdata) < 0) {
+        return -1;
+    }
+
     // How a pointer to the texture data is returned it need to be unswizzled before it can be used
     if (prepareTextureForDownload(texture) < 0) {
         return -1;
@@ -764,6 +820,18 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
 {
     PSP_RenderData *data = renderer->driverdata;
     SDL_Texture *previous = data->bound_target;
+
+    /* Resident targets require only a logical state change. Migration
+     * may copy or evict storage referenced by the previous list. */
+    if (texture && !textureInVRAM(texture->driverdata)) {
+        if (data->pending_list) {
+            ++data->migration_waits;
+        }
+        if (waitPendingGPUList(data) < 0) {
+            renderer->target = previous;
+            return -1;
+        }
+    }
 
     if (texture && makeTargetResident(renderer, texture) < 0) {
         /* SDL has already assigned renderer->target. Restore the actual
@@ -1760,7 +1828,78 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         }
         disableTexture(data);
     }
+    if (data->experiment_async && renderer->vertex_data_allocation <= 256u * 1024u) {
+        const int bytes = sceGuFinish();
+        void *spare = data->retained_vertices;
+        const size_t spare_allocation = data->retained_allocation;
+        /* SDL core resets vertex_data_used and recycles command nodes
+         * after RunCommandQueue. Transfer allocation, not commands.
+         * No GE draw may reference the replacement allocation. */
+        data->retained_vertices = renderer->vertex_data;
+        data->retained_allocation = renderer->vertex_data_allocation;
+        renderer->vertex_data = spare;
+        renderer->vertex_data_allocation = spare_allocation;
+        data->pending_list = SDL_TRUE;
+        ++data->async_submits;
+        if (bytes < 0 || (size_t)bytes > PSP_GPU_LIST_SIZE_BYTES) {
+            waitPendingGPUList(data);
+            return SDL_SetError("Couldn't finish experimental PSP GPU list");
+        }
+        return 0;
+    }
+    if (data->experiment_async) {
+        ++data->budget_fallbacks;
+    }
     return finishAndSyncGPUList(data);
+}
+
+/* Private core hooks: only the target-switch flush may defer its wait.
+ * Match the backend callback, not a user-visible renderer name. */
+void PSP_ExperimentPrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
+{
+    if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
+        PSP_RenderData *data = renderer->driverdata;
+        data->experiment_async = prepare && data->experiment_enabled && renderer->batching &&
+                                 (!texture || textureInVRAM(texture->driverdata));
+    }
+}
+
+int PSP_ExperimentDrain(SDL_Renderer *renderer)
+{
+    if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
+        return waitPendingGPUList(renderer->driverdata);
+    }
+    return 0;
+}
+
+void PSP_ExperimentSelectTargetAsync(SDL_Renderer *renderer, int enabled)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    data->experiment_enabled = enabled ? SDL_TRUE : SDL_FALSE;
+}
+
+void PSP_ExperimentCounters(SDL_Renderer *renderer, unsigned *out)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    out[0] = data->async_submits;
+    out[1] = data->async_waits;
+    out[2] = data->budget_fallbacks;
+    out[3] = data->migration_waits;
+    out[4] = data->pending_list;
+    out[5] = renderer->vertex_data_allocation;
+    out[6] = data->retained_allocation;
+}
+
+
+int PSP_ExperimentWait(SDL_Renderer *renderer)
+{
+    return waitPendingGPUList(renderer->driverdata);
+}
+
+int PSP_ExperimentPoll(SDL_Renderer *renderer)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    return data->pending_list ? sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) : 0;
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
@@ -1772,6 +1911,10 @@ static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
 static int PSP_RenderPresent(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+
+    if (waitPendingGPUList(data) < 0) {
+        return -1;
+    }
 
     /* GU swap uses its cached framebuffer pointer and format. Restore
      * the screen before swapping even if the last queue drew to a target
@@ -1813,13 +1956,25 @@ static void PSP_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *texture)
         return;
     }
 
-    if (textureInVRAM(psp_tex)) {
-        vfree(psp_tex->data);
-    } else {
-        SDL_free(psp_tex->data);
+    /* The core ignores a failed unbind during destruction. Do not retain
+     * an SDL_Texture pointer that the core is about to free. */
+    if (data->bound_target == texture) {
+        renderer->target = NULL;
+        renderer->viewport = renderer->viewport_backup;
+        renderer->clip_rect = renderer->clip_rect_backup;
+        renderer->clipping_enabled = renderer->clipping_enabled_backup;
+        renderer->scale = renderer->scale_backup;
+        renderer->logical_w = renderer->logical_w_backup;
+        renderer->logical_h = renderer->logical_h_backup;
+        selectRenderTarget(data, NULL);
     }
-    SDL_free(psp_tex);
     texture->driverdata = NULL;
+    if (waitPendingGPUList(data) < 0) {
+        psp_tex->retired_next = data->retired_textures;
+        data->retired_textures = psp_tex;
+        return;
+    }
+    releaseRetiredTexture(psp_tex);
 }
 
 static void PSP_DestroyRenderer(SDL_Renderer *renderer)
@@ -1828,6 +1983,13 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
     if (data) {
         sceKernelDisableSubIntr(PSP_VBLANK_INT, 0);
         sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, 0);
+        /* Retry a transient failure at the final ownership boundary.
+         * On a persistent GE failure, deliberately retain GPU-owned
+         * storage instead of recycling memory that may still be read. */
+        if (waitPendingGPUList(data) < 0 && waitPendingGPUList(data) < 0) {
+            return;
+        }
+        SDL_free(data->retained_vertices);
         sceDisplayWaitVblankStart();
         sceGuDisplay(GU_FALSE);
 

@@ -246,6 +246,11 @@ static SDL_INLINE void DebugLogRenderCommands(const SDL_RenderCommand *cmd)
 #endif
 }
 
+#if SDL_VIDEO_RENDER_PSP
+extern void PSP_ExperimentPrepareTargetFlush(SDL_Renderer *, SDL_Texture *, SDL_bool);
+extern int PSP_ExperimentDrain(SDL_Renderer *);
+#endif
+
 static int FlushRenderCommands(SDL_Renderer *renderer)
 {
     int retval;
@@ -293,7 +298,15 @@ static SDL_INLINE int FlushRenderCommandsIfNotBatching(SDL_Renderer *renderer)
 
 int SDL_RenderFlush(SDL_Renderer *renderer)
 {
+#if SDL_VIDEO_RENDER_PSP
+    const int rc = FlushRenderCommands(renderer);
+    if (rc < 0) {
+        return rc;
+    }
+    return PSP_ExperimentDrain(renderer);
+#else
     return FlushRenderCommands(renderer);
+#endif
 }
 
 void *SDL_AllocateRenderVertices(SDL_Renderer *renderer, const size_t numbytes, const size_t alignment, size_t *offset)
@@ -2294,7 +2307,19 @@ int SDL_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         return 0;
     }
 
+#if SDL_VIDEO_RENDER_PSP
+    {
+        int rc;
+        PSP_ExperimentPrepareTargetFlush(renderer, texture, SDL_TRUE);
+        rc = FlushRenderCommands(renderer);
+        PSP_ExperimentPrepareTargetFlush(renderer, texture, SDL_FALSE);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+#else
     FlushRenderCommands(renderer); /* time to send everything to the GPU! */
+#endif
 
     SDL_LockMutex(renderer->target_mutex);
 
