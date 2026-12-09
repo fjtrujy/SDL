@@ -1,6 +1,6 @@
 /*
   Simple DirectMedia Layer
-  Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
 
   This software is provided 'as-is', without any express or implied
   warranty.  In no event will the authors be held liable for any damages
@@ -47,10 +47,22 @@ typedef struct
 
 typedef struct
 {
+    SDL_Rect viewport;
+    SDL_Rect cliprect;
+    SDL_bool cliprect_enabled;
+    SDL_bool dirty;
+    SDL_bool visible;
+    int drawablew;
+    int drawableh;
+} PSP_DrawstateCache;
+
+typedef struct
+{
     uint32_t __attribute__((aligned(16))) guList[GPU_LIST_SIZE];
     void *frontbuffer;               /**< main screen buffer */
     void *backbuffer;                /**< buffer presented to display */
     PSP_BlendInfo blendInfo;         /**< current blend info */
+    PSP_DrawstateCache drawstate;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
     SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
@@ -699,9 +711,14 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
     if (texture) {
         PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
         sceGuDrawBuffer(psp_tex->format, vrelptr(psp_tex->data), psp_tex->width);
+        data->drawstate.drawablew = texture->w;
+        data->drawstate.drawableh = texture->h;
     } else {
         sceGuDrawBuffer(data->drawBufferFormat, vrelptr(data->frontbuffer), PSP_FRAME_BUFFER_WIDTH);
+        data->drawstate.drawablew = PSP_SCREEN_WIDTH;
+        data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
     }
+    data->drawstate.dirty = SDL_TRUE;
     finishAndSyncGPUList(data);
 
     return 0;
@@ -873,28 +890,72 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
 
 static inline int PSP_RenderSetViewPort(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
-    const SDL_Rect *viewport = &cmd->data.viewport.rect;
-
-    sceGuOffset(2048 - (viewport->w >> 1), 2048 - (viewport->h >> 1));
-    sceGuViewport(2048, 2048, viewport->w, viewport->h);
-    sceGuScissor(viewport->x, viewport->y, viewport->w, viewport->h);
+    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+    data->drawstate.viewport = cmd->data.viewport.rect;
+    data->drawstate.dirty = SDL_TRUE;
 
     return 0;
 }
 
 static inline int PSP_RenderSetClipRect(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
-    const SDL_Rect *rect = &cmd->data.cliprect.rect;
-
-    if (cmd->data.cliprect.enabled) {
-        sceGuEnable(GU_SCISSOR_TEST);
-        sceGuScissor(rect->x, rect->y, rect->w, rect->h);
-    } else {
-        sceGuDisable(GU_SCISSOR_TEST);
-    }
+    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+    data->drawstate.cliprect = cmd->data.cliprect.rect;
+    data->drawstate.cliprect_enabled = cmd->data.cliprect.enabled;
+    data->drawstate.dirty = SDL_TRUE;
 
     return 0;
 }
+
+static SDL_bool PSP_SetDrawState(PSP_RenderData *data)
+{
+    PSP_DrawstateCache *state = &data->drawstate;
+    if (state->dirty) {
+        const SDL_Rect bounds = { 0, 0, state->drawablew, state->drawableh };
+        SDL_Rect rect = state->viewport;
+        state->visible = SDL_TRUE;
+
+        if (state->cliprect_enabled) {
+            const SDL_Rect local_viewport = { 0, 0, rect.w, rect.h };
+            SDL_Rect clip;
+            state->visible = SDL_IntersectRect(&local_viewport, &state->cliprect, &clip);
+            if (state->visible) {
+                clip.x += rect.x;
+                clip.y += rect.y;
+                rect = clip;
+            }
+        }
+
+        if (state->visible) {
+            state->visible = SDL_IntersectRect(&bounds, &rect, &rect);
+        }
+        if (state->visible) {
+            sceGuScissor(rect.x, rect.y, rect.w, rect.h);
+        }
+        state->dirty = SDL_FALSE;
+    }
+    return state->visible;
+}
+
+/* GU_TRANSFORM_2D ignores the GU viewport. Translate the batched vertices
+ * before the GE consumes them, including the cache writeback for the edits. */
+#define PSP_OFFSET_VERTICES(Name, Type) \
+static void Name(const PSP_DrawstateCache *state, Type *verts, size_t count) \
+{ \
+    size_t i; \
+    if (state->viewport.x || state->viewport.y) { \
+        for (i = 0; i < count; ++i) { \
+            verts[i].x += state->viewport.x; \
+            verts[i].y += state->viewport.y; \
+        } \
+        sceKernelDcacheWritebackRange(verts, count * sizeof(*verts)); \
+    } \
+}
+
+PSP_OFFSET_VERTICES(PSP_OffsetVertV, VertV)
+PSP_OFFSET_VERTICES(PSP_OffsetVertTV, VertTV)
+PSP_OFFSET_VERTICES(PSP_OffsetVertCV, VertCV)
+PSP_OFFSET_VERTICES(PSP_OffsetVertTCV, VertTCV)
 
 static inline int PSP_RenderSetDrawColor(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
@@ -911,6 +972,7 @@ static inline int PSP_RenderSetDrawColor(SDL_Renderer *renderer, SDL_RenderComma
 
 static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
+    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
     uint8_t colorR, colorG, colorB, colorA;
 
     colorR = cmd->data.color.r;
@@ -918,6 +980,9 @@ static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd
     colorB = cmd->data.color.b;
     colorA = cmd->data.color.a;
 
+    /* SDL_RenderClear ignores the viewport and clipping rectangle. */
+    sceGuScissor(0, 0, data->drawstate.drawablew, data->drawstate.drawableh);
+    data->drawstate.dirty = SDL_TRUE;
     sceGuClearColor(GU_RGBA(colorR, colorG, colorB, colorA));
     sceGuClearStencil(colorA);
     sceGuClear(GU_FAST_CLEAR_BIT | GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT);
@@ -961,7 +1026,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
 
@@ -981,6 +1046,11 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 nextcmd = nextcmd->next;
             }
 
+            if (!PSP_SetDrawState(data)) {
+                cmd = finalcmd;
+                break;
+            }
+            PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
@@ -997,7 +1067,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
             uint8_t gu_primitive = count > 2 ? GU_LINE_STRIP : GU_LINES;
@@ -1021,6 +1091,11 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 nextcmd = nextcmd->next;
             }
 
+            if (!PSP_SetDrawState(data)) {
+                cmd = finalcmd;
+                break;
+            }
+            PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
@@ -1037,7 +1112,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
-            const VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
+            VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
             const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
 
@@ -1057,6 +1132,11 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 nextcmd = nextcmd->next;
             }
 
+            if (!PSP_SetDrawState(data)) {
+                cmd = finalcmd;
+                break;
+            }
+            PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             for (int i = 0; i < passes; i++) {
                 setBlendMode(renderer, thisblend, i);
@@ -1073,7 +1153,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *finalcmd = cmd;
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
-            const void *verts = (void *)(vertices + cmd->data.draw.first);
+            VertTV *verts = (VertTV *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
             const int passes = neededPassesForBlendMode(thisblend);
             const size_t structSize = sizeof(VertTV);
@@ -1102,6 +1182,11 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 nextcmd = nextcmd->next;
             }
 
+            if (!PSP_SetDrawState(data)) {
+                cmd = finalcmd;
+                break;
+            }
+            PSP_OffsetVertTV(&data->drawstate, verts, count);
             prepareTextureForUpload(texture);
 
             tbw = psp_tex->swizzled ? psp_tex->swizzledWidth : psp_tex->width;
@@ -1132,7 +1217,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_RenderCommand *finalcmd = cmd;
             SDL_RenderCommand *nextcmd = cmd->next;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
-            const void *verts = (void *)(vertices + cmd->data.draw.first);
+            void *verts = (void *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
             const int passes = neededPassesForBlendMode(thisblend);
             const size_t structSize = cmd->data.draw.texture != NULL ? sizeof(VertTCV) : sizeof(VertCV);
@@ -1161,11 +1246,16 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 nextcmd = nextcmd->next;
             }
 
+            if (!PSP_SetDrawState(data)) {
+                cmd = finalcmd;
+                break;
+            }
             if (texture != NULL) {
                 uint32_t tbw;
                 void *twp;
                 PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
+                PSP_OffsetVertTCV(&data->drawstate, (VertTCV *)verts, count);
                 prepareTextureForUpload(texture);
 
                 tbw = psp_tex->swizzled ? psp_tex->swizzledWidth : psp_tex->width;
@@ -1175,6 +1265,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 sceGuTexImage(0, psp_tex->textureWidth, psp_tex->textureHeight, tbw, twp);
                 sceGuTexFilter(psp_tex->filter, psp_tex->filter);
                 sceGuEnable(GU_TEXTURE_2D);
+            } else {
+                PSP_OffsetVertCV(&data->drawstate, (VertCV *)verts, count);
             }
             
             setShadeModel(data, GU_SMOOTH);
@@ -1290,6 +1382,11 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceKernelDcacheWritebackAll();
 
     data->drawBufferFormat = pixelFormatToPSPFMT(SDL_GetWindowPixelFormat(window));
+    data->drawstate.drawablew = PSP_SCREEN_WIDTH;
+    data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
+    data->drawstate.viewport.w = PSP_SCREEN_WIDTH;
+    data->drawstate.viewport.h = PSP_SCREEN_HEIGHT;
+    data->drawstate.dirty = SDL_TRUE;
 
     /* Specific GU init */
     bufferSize = getMemorySize(PSP_FRAME_BUFFER_WIDTH, PSP_SCREEN_HEIGHT, data->drawBufferFormat);
