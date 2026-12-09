@@ -77,6 +77,14 @@ typedef struct
 
 typedef struct PSP_Texture PSP_Texture;
 
+typedef enum
+{
+    PSP_LIST_IDLE,
+    PSP_LIST_RECORDING,
+    PSP_LIST_SUBMITTED,
+    PSP_LIST_POISONED
+} PSP_ListState;
+
 typedef struct
 {
     Uint8 guListStorage[GPU_LIST_STORAGE_BYTES + GPU_LIST_CACHE_ALIGNMENT - 1];
@@ -100,7 +108,8 @@ typedef struct
     SDL_bool experiment_async;
     SDL_bool experiment_enabled;
     unsigned async_submits, async_waits, budget_fallbacks, migration_waits;
-    SDL_bool pending_list;
+    PSP_ListState list_state;
+    SDL_bool deferred_list;
     void *retained_vertices;
     size_t retained_allocation;
     PSP_Texture *retired_textures;
@@ -179,12 +188,18 @@ static void releaseRetiredTexture(PSP_Texture *texture)
  * then becomes a CPU-owned spare allocation. */
 static int waitPendingGPUList(PSP_RenderData *data)
 {
-    if (data->pending_list) {
+    if (data->list_state == PSP_LIST_POISONED || data->list_state == PSP_LIST_RECORDING) {
+        return SDL_SetError("PSP GU list has no trustworthy completion boundary");
+    }
+    if (data->list_state == PSP_LIST_SUBMITTED) {
         if (sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE) < 0) {
             return SDL_SetError("Couldn't retire PSP GPU list");
         }
-        ++data->async_waits;
-        data->pending_list = SDL_FALSE;
+        if (data->deferred_list) {
+            ++data->async_waits;
+            data->deferred_list = SDL_FALSE;
+        }
+        data->list_state = PSP_LIST_IDLE;
         data->modulation_used = 0;
         while (data->retired_textures) {
             PSP_Texture *texture = data->retired_textures;
@@ -563,23 +578,37 @@ static int startGPUList(PSP_RenderData *data)
     if (sceGuStart(GU_DIRECT, data->guList) < 0) {
         return SDL_SetError("Couldn't start PSP GPU list");
     }
+    data->list_state = PSP_LIST_RECORDING;
+    return 0;
+}
+
+/* Finish may fail after emitting END but before restoring GU's parent
+ * context. Do not retry Finish, or start a new list, in that state. */
+static int finishGPUList(PSP_RenderData *data)
+{
+    int bytes;
+    SDL_assert(data->list_state == PSP_LIST_RECORDING);
+    bytes = sceGuFinish();
+    if (bytes < 0) {
+        data->list_state = PSP_LIST_POISONED;
+        return SDL_SetError("Couldn't finish PSP GPU list");
+    }
+    data->list_state = PSP_LIST_SUBMITTED;
+    if ((size_t)bytes > PSP_GPU_LIST_SIZE_BYTES) {
+        return SDL_SetError("PSP GPU list exceeded its capacity");
+    }
     return 0;
 }
 
 static int finishAndSyncGPUList(PSP_RenderData *data)
 {
-    int g_packet_size = sceGuFinish();
-    int result = sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-    if (g_packet_size < 0 || result < 0) {
-        return SDL_SetError("Couldn't finish PSP GPU list");
+    int rc = finishGPUList(data);
+    if (data->list_state == PSP_LIST_SUBMITTED && waitPendingGPUList(data) < 0) {
+        return -1;
     }
-    SDL_assert((size_t)g_packet_size <= PSP_GPU_LIST_SIZE_BYTES);
-    if ((size_t)g_packet_size > PSP_GPU_LIST_SIZE_BYTES) {
-        return SDL_SetError("PSP GPU list exceeded its capacity");
-    }
-    data->modulation_used = 0;
-    return 0;
+    return rc;
 }
+
 
 /* GU_DIRECT writes commands as they are emitted. Check before writing,
  * not after sceGuFinish(), which is too late to prevent an overrun. */
@@ -824,7 +853,7 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
     /* Resident targets require only a logical state change. Migration
      * may copy or evict storage referenced by the previous list. */
     if (texture && !textureInVRAM(texture->driverdata)) {
-        if (data->pending_list) {
+        if (data->list_state != PSP_LIST_IDLE) {
             ++data->migration_waits;
         }
         if (waitPendingGPUList(data) < 0) {
@@ -1465,7 +1494,7 @@ static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData 
 }
 
 
-static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
+static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
     PSP_TextureState texture_state = { 0 };
@@ -1829,28 +1858,51 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         disableTexture(data);
     }
     if (data->experiment_async && renderer->vertex_data_allocation <= 256u * 1024u) {
-        const int bytes = sceGuFinish();
-        void *spare = data->retained_vertices;
-        const size_t spare_allocation = data->retained_allocation;
-        /* SDL core resets vertex_data_used and recycles command nodes
-         * after RunCommandQueue. Transfer allocation, not commands.
-         * No GE draw may reference the replacement allocation. */
-        data->retained_vertices = renderer->vertex_data;
-        data->retained_allocation = renderer->vertex_data_allocation;
-        renderer->vertex_data = spare;
-        renderer->vertex_data_allocation = spare_allocation;
-        data->pending_list = SDL_TRUE;
-        ++data->async_submits;
-        if (bytes < 0 || (size_t)bytes > PSP_GPU_LIST_SIZE_BYTES) {
-            waitPendingGPUList(data);
-            return SDL_SetError("Couldn't finish experimental PSP GPU list");
+        int rc = finishGPUList(data);
+        if (rc == 0) {
+            ++data->async_submits;
+            data->deferred_list = SDL_TRUE;
         }
-        return 0;
+        return rc;
     }
     if (data->experiment_async) {
         ++data->budget_fallbacks;
     }
     return finishAndSyncGPUList(data);
+}
+
+/* At the core return boundary the current queue is discarded, even on
+ * error. Move the allocation only if this queue actually owns a list.
+ * An older pending list has a different, already retained allocation. */
+static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    int rc;
+    if (waitPendingGPUList(data) < 0) {
+        return -1;
+    }
+    rc = runCommandQueue(renderer, cmd, vertices, vertsize);
+    if (data->list_state == PSP_LIST_RECORDING) {
+        /* Unexpected early exit from command emission. Close the list
+         * once and preserve the original error result. */
+        finishAndSyncGPUList(data);
+        rc = -1;
+    }
+    if (data->list_state != PSP_LIST_IDLE) {
+        void *spare = data->retained_vertices;
+        const size_t spare_allocation = data->retained_allocation;
+        data->retained_vertices = renderer->vertex_data;
+        data->retained_allocation = renderer->vertex_data_allocation;
+        renderer->vertex_data = spare;
+        renderer->vertex_data_allocation = spare_allocation;
+    }
+    if (rc < 0) {
+        /* Next queue re-emits target/viewport/clip state. Core queues
+         * material state again after discarding a failed queue. */
+        data->target_dirty = SDL_TRUE;
+        data->drawstate.dirty = SDL_TRUE;
+    }
+    return rc;
 }
 
 /* Private core hooks: only the target-switch flush may defer its wait.
@@ -1885,7 +1937,7 @@ void PSP_ExperimentCounters(SDL_Renderer *renderer, unsigned *out)
     out[1] = data->async_waits;
     out[2] = data->budget_fallbacks;
     out[3] = data->migration_waits;
-    out[4] = data->pending_list;
+    out[4] = data->list_state != PSP_LIST_IDLE;
     out[5] = renderer->vertex_data_allocation;
     out[6] = data->retained_allocation;
 }
@@ -1899,7 +1951,7 @@ int PSP_ExperimentWait(SDL_Renderer *renderer)
 int PSP_ExperimentPoll(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = renderer->driverdata;
-    return data->pending_list ? sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) : 0;
+    return data->list_state == PSP_LIST_SUBMITTED ? sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) : 0;
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
@@ -1977,6 +2029,8 @@ static void PSP_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *texture)
     releaseRetiredTexture(psp_tex);
 }
 
+static SDL_bool gu_quarantined;
+
 static void PSP_DestroyRenderer(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
@@ -1987,6 +2041,7 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
          * On a persistent GE failure, deliberately retain GPU-owned
          * storage instead of recycling memory that may still be read. */
         if (waitPendingGPUList(data) < 0 && waitPendingGPUList(data) < 0) {
+            gu_quarantined = SDL_TRUE;
             return;
         }
         SDL_free(data->retained_vertices);
@@ -2015,6 +2070,10 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     PSP_RenderData *data;
     uint32_t bufferSize = 0;
     SDL_bool dynamicVsync;
+
+    if (gu_quarantined) {
+        return SDL_SetError("PSP GU ownership quarantined after a failed fence");
+    }
 
     data = (PSP_RenderData *)SDL_calloc(1, sizeof(*data));
     if (!data) {
@@ -2055,8 +2114,19 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     }
     data->target_capacity = vlargestblock();
 
-    sceGuInit();
-    sceGuStart(GU_DIRECT, data->guList);
+    if (sceGuInit() < 0) {
+        vfree(data->backbuffer);
+        vfree(data->frontbuffer);
+        SDL_free(data);
+        return SDL_SetError("Couldn't initialize PSP GU");
+    }
+    if (startGPUList(data) < 0) {
+        sceGuTerm();
+        vfree(data->backbuffer);
+        vfree(data->frontbuffer);
+        SDL_free(data);
+        return -1;
+    }
     sceGuDrawBuffer(data->drawBufferFormat, vrelptr(data->frontbuffer), PSP_FRAME_BUFFER_WIDTH);
     sceGuDispBuffer(PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT, vrelptr(data->backbuffer), PSP_FRAME_BUFFER_WIDTH);
 
@@ -2076,8 +2146,17 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     data->blendInfo.mode = SDL_BLENDMODE_INVALID;
     sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 
-    sceGuFinish();
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    if (finishAndSyncGPUList(data) < 0) {
+        if (waitPendingGPUList(data) < 0) {
+            gu_quarantined = SDL_TRUE;
+            return -1; /* Keep all potentially referenced storage. */
+        }
+        sceGuTerm();
+        vfree(data->backbuffer);
+        vfree(data->frontbuffer);
+        SDL_free(data);
+        return -1;
+    }
 
     sceDisplayWaitVblankStart();
     sceGuDisplay(GU_TRUE);
