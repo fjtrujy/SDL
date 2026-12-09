@@ -38,21 +38,19 @@
 #define PSP_GPU_LIST_SIZE_BYTES (128 * 1024)
 #endif
 
-/* Leave room for FINISH and END. A textured, two-pass draw with a dirty
- * scissor uses at most 37 GE words with the current GU calls. Reserve 64
- * words conservatively. Clears also reserve their in-list vertex storage.
+/* Leave room for FINISH and END. Reserve 64 GE words conservatively
+ * for each draw, including texture, blend and scissor state. Clears also
+ * reserve their in-list vertex storage.
  * The minimum capacity accommodates setup and a full-width fast clear. */
 #define GPU_LIST_END_BYTES (2 * sizeof(uint32_t))
 #define GPU_DRAW_BUDGET_BYTES (64 * sizeof(uint32_t))
 SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PSP_GPU_LIST_SIZE_BYTES % 16 == 0);
 #define MAX_VERTICES 65535
-#define MASK_ALPHA 0xFF000000
-#define MASK_RGB 0x00FFFFFF
 
 typedef struct
 {
     uint8_t shade; /**< GU_FLAT or GU_SMOOTH */
-    uint8_t mode;  /**< GU_ADD, GU_SUBTRACT, GU_REVERSE_SUBTRACT, GU_MIN, GU_MAX */
+    SDL_BlendMode mode; /**< Current SDL blend mode. */
 } PSP_BlendInfo;
 
 typedef struct
@@ -607,72 +605,6 @@ static int reserveGPUListSpace(PSP_RenderData *data, size_t bytes)
     return 0;
 }
 
-#define GU_INVALID_ENUM -1
-static int32_t GetBlendFunc(SDL_BlendFactor factor)
-{
-    switch (factor) {
-    case SDL_BLENDFACTOR_ZERO:
-        return GU_FIX;
-    case SDL_BLENDFACTOR_ONE:
-        return GU_FIX; /* GU_ONE not available, use GU_FIX with appropriate fix value */
-    case SDL_BLENDFACTOR_SRC_COLOR:
-        return GU_SRC_COLOR;
-    case SDL_BLENDFACTOR_ONE_MINUS_SRC_COLOR:
-        return GU_ONE_MINUS_SRC_COLOR;
-    case SDL_BLENDFACTOR_SRC_ALPHA:
-        return GU_SRC_ALPHA;
-    case SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA:
-        return GU_ONE_MINUS_SRC_ALPHA;
-    case SDL_BLENDFACTOR_DST_COLOR:
-        return GU_DST_COLOR;
-    case SDL_BLENDFACTOR_ONE_MINUS_DST_COLOR:
-        return GU_ONE_MINUS_DST_COLOR;
-    case SDL_BLENDFACTOR_DST_ALPHA:
-        return GU_DST_ALPHA;
-    case SDL_BLENDFACTOR_ONE_MINUS_DST_ALPHA:
-        return GU_ONE_MINUS_DST_ALPHA;
-    default:
-        return GU_INVALID_ENUM;
-    }
-}
-
-static int32_t GetBlendEquation(SDL_BlendOperation operation)
-{
-    switch (operation) {
-    case SDL_BLENDOPERATION_ADD:
-        return GU_ADD;
-    case SDL_BLENDOPERATION_SUBTRACT:
-        return GU_SUBTRACT;
-    case SDL_BLENDOPERATION_REV_SUBTRACT:
-        return GU_REVERSE_SUBTRACT;
-    case SDL_BLENDOPERATION_MINIMUM:
-        return GU_MIN;
-    case SDL_BLENDOPERATION_MAXIMUM:
-        return GU_MAX;
-    default:
-        return GU_INVALID_ENUM;
-    }
-}
-
-static inline int neededPassesForBlendMode(SDL_BlendMode blendMode)
-{
-    switch (blendMode) {
-    case SDL_BLENDMODE_NONE:
-        return 1;
-    case SDL_BLENDMODE_BLEND:
-        return 2;
-    case SDL_BLENDMODE_ADD:
-        return 1;
-    case SDL_BLENDMODE_MOD:
-        return 1;
-    case SDL_BLENDMODE_MUL:
-        return 2;
-    default:
-        SDL_assert("neededPassesForBlendMode: Invalid blend mode");
-        return 0;
-    }
-}
-
 static inline void setShadeModel(PSP_RenderData *data, uint8_t shade)
 {
     if (data->blendInfo.shade != shade) {
@@ -681,65 +613,40 @@ static inline void setShadeModel(PSP_RenderData *data, uint8_t shade)
     }
 }
 
-static inline void setBlendMode(SDL_Renderer *renderer, uint8_t blendMode, int passes)
+static inline void setBlendMode(PSP_RenderData *data, SDL_BlendMode blendMode)
 {
-    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
+    if (data->blendInfo.mode == blendMode) {
+        return;
+    }
+
+    /* The GE blends RGB only. Framebuffer alpha is stencil storage;
+     * an additional RGB blend pass cannot update it. Keep stencil
+     * disabled and preserve destination alpha on ordinary draws. */
     switch (blendMode) {
     case SDL_BLENDMODE_NONE:
-        if (data->blendInfo.mode != blendMode) {
-            sceGuDisable(GU_BLEND);
-            sceGuPixelMask(0);
-            data->blendInfo.mode = blendMode;
-        }
+        sceGuDisable(GU_BLEND);
         break;
     case SDL_BLENDMODE_BLEND:
-        switch (passes) {
-            case 0: // RGB pass
-                sceGuEnable(GU_BLEND);
-                sceGuPixelMask(MASK_ALPHA);
-                sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
-                break;
-            case 1: // Alpha pass
-                sceGuPixelMask(MASK_RGB);
-                sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
-                sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_ALPHA, 0xFFFFFFFF, 0);
-                break;
-            default:
-                SDL_assert("SDL_BLENDMODE_BLEND: Invalid number of passes");
-        }
+        sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+        sceGuEnable(GU_BLEND);
         break;
     case SDL_BLENDMODE_ADD:
-        sceGuEnable(GU_BLEND);
-        sceGuPixelMask(MASK_ALPHA);
         sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_FIX, 0, 0x00FFFFFF);
+        sceGuEnable(GU_BLEND);
         break;
     case SDL_BLENDMODE_MOD:
+        sceGuBlendFunc(GU_ADD, GU_FIX, GU_OTHER_COLOR, 0, 0);
         sceGuEnable(GU_BLEND);
-        sceGuPixelMask(MASK_ALPHA);
-        sceGuBlendFunc(GU_ADD, GU_FIX, GU_SRC_COLOR, 0, 0);
         break;
     case SDL_BLENDMODE_MUL:
-        switch (passes) {
-            case 0: // Cs*Cd
-                sceGuEnable(GU_BLEND);
-                sceGuPixelMask(MASK_ALPHA);
-                sceGuBlendFunc(GU_ADD, GU_DST_COLOR, GU_FIX, 0, 0x00000000);
-                break;
-            case 1: // + Cd*(1 - srcA)
-                sceGuTexFunc(data->blendInfo.shade == GU_SMOOTH ? GU_TFX_MODULATE : GU_TFX_REPLACE, GU_TCC_RGBA);
-                sceGuBlendFunc(GU_ADD, GU_FIX, GU_ONE_MINUS_SRC_ALPHA, 0x00000000, 0);
-                break;
-            default:
-                SDL_assert("SDL_BLENDMODE_MUL: Invalid number of passes");
-        }
+        sceGuBlendFunc(GU_ADD, GU_OTHER_COLOR, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+        sceGuEnable(GU_BLEND);
         break;
+    default:
+        SDL_assert(!"Unsupported PSP blend mode");
+        return;
     }
-}
-
-static inline void postBlendMode(PSP_RenderData *data, uint8_t blendMode)
-{
     data->blendInfo.mode = blendMode;
-    sceGuPixelMask(0);
 }
 
 static void PSP_WindowEvent(SDL_Renderer *renderer, const SDL_WindowEvent *event)
@@ -748,23 +655,16 @@ static void PSP_WindowEvent(SDL_Renderer *renderer, const SDL_WindowEvent *event
 
 static SDL_bool PSP_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMode blendMode)
 {
-    SDL_BlendFactor srcColorFactor = SDL_GetBlendModeSrcColorFactor(blendMode);
-    SDL_BlendFactor srcAlphaFactor = SDL_GetBlendModeSrcAlphaFactor(blendMode);
-    SDL_BlendOperation colorOperation = SDL_GetBlendModeColorOperation(blendMode);
-    SDL_BlendFactor dstColorFactor = SDL_GetBlendModeDstColorFactor(blendMode);
-    SDL_BlendFactor dstAlphaFactor = SDL_GetBlendModeDstAlphaFactor(blendMode);
-    SDL_BlendOperation alphaOperation = SDL_GetBlendModeAlphaOperation(blendMode);
-
-    if (GetBlendFunc(srcColorFactor) == GU_INVALID_ENUM ||
-        GetBlendFunc(srcAlphaFactor) == GU_INVALID_ENUM ||
-        GetBlendEquation(colorOperation) == GU_INVALID_ENUM ||
-        GetBlendFunc(dstColorFactor) == GU_INVALID_ENUM ||
-        GetBlendFunc(dstAlphaFactor) == GU_INVALID_ENUM ||
-        GetBlendEquation(alphaOperation) == GU_INVALID_ENUM) {
+    switch (blendMode) {
+    case SDL_BLENDMODE_NONE:
+    case SDL_BLENDMODE_BLEND:
+    case SDL_BLENDMODE_ADD:
+    case SDL_BLENDMODE_MOD:
+    case SDL_BLENDMODE_MUL:
+        return SDL_TRUE;
+    default:
         return SDL_FALSE;
     }
-
-    return SDL_TRUE;
 }
 
 static int PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture)
@@ -1191,6 +1091,7 @@ static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
     uint8_t colorR, colorG, colorB, colorA;
+    int flags = GU_FAST_CLEAR_BIT | GU_COLOR_BUFFER_BIT;
 
     colorR = cmd->data.color.r;
     colorG = cmd->data.color.g;
@@ -1201,8 +1102,23 @@ static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd
     sceGuScissor(0, 0, data->drawstate.drawablew, data->drawstate.drawableh);
     data->drawstate.dirty = SDL_TRUE;
     sceGuClearColor(GU_RGBA(colorR, colorG, colorB, colorA));
-    sceGuClearStencil(colorA);
-    sceGuClear(GU_FAST_CLEAR_BIT | GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT);
+    switch (currentDrawBufferFormat(renderer)) {
+    case GU_PSM_5551:
+        sceGuClearStencil(colorA >> 7);
+        flags |= GU_STENCIL_BUFFER_BIT;
+        break;
+    case GU_PSM_4444:
+        sceGuClearStencil(colorA >> 4);
+        flags |= GU_STENCIL_BUFFER_BIT;
+        break;
+    case GU_PSM_8888:
+        sceGuClearStencil(colorA);
+        flags |= GU_STENCIL_BUFFER_BIT;
+        break;
+    default:
+        break;
+    }
+    sceGuClear(flags);
 
     return 0;
 }
@@ -1235,7 +1151,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         case SDL_RENDERCMD_FILL_RECTS:
         case SDL_RENDERCMD_COPY:
         case SDL_RENDERCMD_GEOMETRY:
-            /* At most two passes, with scissor, texture, shade, blend
+            /* A draw with scissor, texture, shade, blend
              * and draw commands. Vertices are submitted directly. */
             budget = GPU_DRAW_BUDGET_BYTES;
             break;
@@ -1273,7 +1189,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
             VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
-            const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
 
             while (nextcmd) {
@@ -1298,11 +1213,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             }
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
-            for (int i = 0; i < passes; i++) {
-                setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
-            }
-            postBlendMode(data, thisblend);
+            setBlendMode(data, thisblend);
+            sceGuDrawArray(GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
             cmd = finalcmd;
 
             break;
@@ -1314,7 +1226,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
             VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
-            const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
             uint8_t gu_primitive = count > 2 ? GU_LINE_STRIP : GU_LINES;
 
@@ -1343,11 +1254,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             }
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
-            for (int i = 0; i < passes; i++) {
-                setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
-            }
-            postBlendMode(data, thisblend);
+            setBlendMode(data, thisblend);
+            sceGuDrawArray(gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
             cmd = finalcmd;
 
             break;
@@ -1359,7 +1267,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
             VertV *verts = (VertV *)(vertices + cmd->data.draw.first);
-            const int passes = neededPassesForBlendMode(thisblend);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertV));
 
             while (nextcmd) {
@@ -1384,11 +1291,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             }
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
-            for (int i = 0; i < passes; i++) {
-                setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
-            }
-            postBlendMode(data, thisblend);
+            setBlendMode(data, thisblend);
+            sceGuDrawArray(GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
             cmd = finalcmd;
 
             break;
@@ -1401,7 +1305,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             VertTV *verts = (VertTV *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
-            const int passes = neededPassesForBlendMode(thisblend);
             const size_t structSize = sizeof(VertTV);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * structSize);
             PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
@@ -1444,11 +1347,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             sceGuEnable(GU_TEXTURE_2D);
             
             setShadeModel(data, GU_FLAT);
-            for (int i = 0; i < passes; i++) {
-                setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
-            }
-            postBlendMode(data, thisblend);
+            setBlendMode(data, thisblend);
+            sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
             sceGuDisable(GU_TEXTURE_2D);
 
             cmd = finalcmd;
@@ -1465,7 +1365,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             void *verts = (void *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
-            const int passes = neededPassesForBlendMode(thisblend);
             const size_t structSize = cmd->data.draw.texture != NULL ? sizeof(VertTCV) : sizeof(VertCV);
             int vtype = texture != NULL ? 
                 GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D : 
@@ -1516,11 +1415,8 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             }
             
             setShadeModel(data, GU_SMOOTH);
-            for (int i = 0; i < passes; i++) {
-                setBlendMode(renderer, thisblend, i);
-                sceGuDrawArray(GU_TRIANGLES, vtype, count, 0, verts);
-            }
-            postBlendMode(data, thisblend);
+            setBlendMode(data, thisblend);
+            sceGuDrawArray(GU_TRIANGLES, vtype, count, 0, verts);
 
             if (texture != NULL) {
                 sceGuDisable(GU_TEXTURE_2D);
@@ -1659,6 +1555,11 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceGuScissor(0, 0, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
     sceGuEnable(GU_SCISSOR_TEST);
     sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_STENCIL_TEST);
+    sceGuPixelMask(0);
+    sceGuShadeModel(GU_FLAT);
+    data->blendInfo.shade = GU_FLAT;
+    data->blendInfo.mode = SDL_BLENDMODE_INVALID;
     sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 
     g_packet_size = sceGuFinish();
