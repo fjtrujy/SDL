@@ -34,7 +34,17 @@
 #include <psputils.h>
 #include <vram.h>
 
-#define GPU_LIST_SIZE 32 * 1024
+#ifndef PSP_GPU_LIST_SIZE_BYTES
+#define PSP_GPU_LIST_SIZE_BYTES (128 * 1024)
+#endif
+
+/* Leave room for FINISH and END. A textured, two-pass draw with a dirty
+ * scissor uses at most 37 GE words with the current GU calls. Reserve 64
+ * words conservatively. Clears also reserve their in-list vertex storage.
+ * The minimum capacity accommodates setup and a full-width fast clear. */
+#define GPU_LIST_END_BYTES (2 * sizeof(uint32_t))
+#define GPU_DRAW_BUDGET_BYTES (64 * sizeof(uint32_t))
+SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PSP_GPU_LIST_SIZE_BYTES % 16 == 0);
 #define MAX_VERTICES 65535
 #define MASK_ALPHA 0xFF000000
 #define MASK_RGB 0x00FFFFFF
@@ -58,7 +68,7 @@ typedef struct
 
 typedef struct
 {
-    uint32_t __attribute__((aligned(16))) guList[GPU_LIST_SIZE];
+    uint32_t __attribute__((aligned(16))) guList[PSP_GPU_LIST_SIZE_BYTES / sizeof(uint32_t)];
     void *frontbuffer;               /**< main screen buffer */
     void *backbuffer;                /**< buffer presented to display */
     PSP_BlendInfo blendInfo;         /**< current blend info */
@@ -432,11 +442,48 @@ static inline void prepareTextureForDownload(SDL_Texture *texture)
     sceKernelDcacheInvalidateRange(psp_tex->data, psp_tex->size);
 }
 
-static inline void finishAndSyncGPUList(PSP_RenderData *data)
+static int startGPUList(PSP_RenderData *data)
+{
+    sceKernelDcacheWritebackRange(data->guList, sizeof(data->guList));
+    if (sceGuStart(GU_DIRECT, data->guList) < 0) {
+        return SDL_SetError("Couldn't start PSP GPU list");
+    }
+    return 0;
+}
+
+static int finishAndSyncGPUList(PSP_RenderData *data)
 {
     int g_packet_size = sceGuFinish();
-    SDL_assert(g_packet_size < GPU_LIST_SIZE);
-    sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    int result = sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+    if (g_packet_size < 0 || result < 0) {
+        return SDL_SetError("Couldn't finish PSP GPU list");
+    }
+    SDL_assert((size_t)g_packet_size <= sizeof(data->guList));
+    if ((size_t)g_packet_size > sizeof(data->guList)) {
+        return SDL_SetError("PSP GPU list exceeded its capacity");
+    }
+    return 0;
+}
+
+/* GU_DIRECT writes commands as they are emitted. Check before writing,
+ * not after sceGuFinish(), which is too late to prevent an overrun. */
+static int reserveGPUListSpace(PSP_RenderData *data, size_t bytes)
+{
+    size_t used = (size_t)sceGuCheckList();
+    const size_t capacity = sizeof(data->guList);
+
+    if (used <= capacity && bytes + GPU_LIST_END_BYTES <= capacity - used) {
+        return 0;
+    }
+    if (finishAndSyncGPUList(data) < 0 || startGPUList(data) < 0) {
+        return -1;
+    }
+    used = (size_t)sceGuCheckList();
+    if (used > capacity || bytes + GPU_LIST_END_BYTES > capacity - used) {
+        finishAndSyncGPUList(data);
+        return SDL_SetError("PSP GPU list too small for a render command");
+    }
+    return 0;
 }
 
 #define GU_INVALID_ENUM -1
@@ -706,8 +753,9 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
 
-    sceKernelDcacheWritebackRange(data->guList, sizeof(data->guList));
-    sceGuStart(GU_DIRECT, data->guList);
+    if (startGPUList(data) < 0) {
+        return -1;
+    }
     if (texture) {
         PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
         sceGuDrawBuffer(psp_tex->format, vrelptr(psp_tex->data), psp_tex->width);
@@ -719,9 +767,7 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
     }
     data->drawstate.dirty = SDL_TRUE;
-    finishAndSyncGPUList(data);
-
-    return 0;
+    return finishAndSyncGPUList(data);
 }
 
 static int PSP_QueueSetViewport(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
@@ -994,11 +1040,39 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
 
-    sceKernelDcacheWritebackRange(data->guList, sizeof(data->guList));
     sceKernelDcacheWritebackRange(vertices, vertsize);
-    sceGuStart(GU_DIRECT, data->guList);
+    if (startGPUList(data) < 0) {
+        return -1;
+    }
 
     while (cmd) {
+        size_t budget = 0;
+        switch (cmd->command) {
+        case SDL_RENDERCMD_SETDRAWCOLOR:
+            /* sceGuColor emits four GE words. */
+            budget = 4 * sizeof(uint32_t);
+            break;
+        case SDL_RENDERCMD_CLEAR:
+            /* GU_FAST_CLEAR_BIT uses two vertices per horizontal block.
+             * Budget for 32-pixel blocks (8888), rounding each vertex up
+             * to 16 bytes, plus scissor, allocation and draw commands. */
+            budget = GPU_DRAW_BUDGET_BYTES + ((data->drawstate.drawablew + 31) / 32) * 2 * 16;
+            break;
+        case SDL_RENDERCMD_DRAW_POINTS:
+        case SDL_RENDERCMD_DRAW_LINES:
+        case SDL_RENDERCMD_FILL_RECTS:
+        case SDL_RENDERCMD_COPY:
+        case SDL_RENDERCMD_GEOMETRY:
+            /* At most two passes, with scissor, texture, shade, blend
+             * and draw commands. Vertices are submitted directly. */
+            budget = GPU_DRAW_BUDGET_BYTES;
+            break;
+        default:
+            break;
+        }
+        if (budget && reserveGPUListSpace(data, budget) < 0) {
+            return -1;
+        }
         switch (cmd->command) {
         case SDL_RENDERCMD_SETVIEWPORT:
         {
@@ -1289,9 +1363,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         cmd = cmd->next;
     }
 
-    finishAndSyncGPUList(data);
-
-    return 0;
+    return finishAndSyncGPUList(data);
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
