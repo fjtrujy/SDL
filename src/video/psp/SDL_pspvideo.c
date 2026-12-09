@@ -62,6 +62,7 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
     SDL_RendererInfo info;
     SDL_WindowTextureData *data = SDL_GetWindowData(window, SDL_WINDOWTEXTUREDATA);
     int i, w, h;
+    SDL_bool created = SDL_FALSE;
 
     SDL_GetWindowSizeInPixels(window, &w, &h);
 
@@ -100,6 +101,7 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
 
         SDL_SetWindowData(window, SDL_WINDOWTEXTUREDATA, data);
         data->renderer = renderer;
+        created = SDL_TRUE;
     } else {
         if (SDL_GetRendererInfo(data->renderer, &info) == -1) {
             return -1;
@@ -118,7 +120,14 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
     }
 
     /* get the PSP renderer's "private" data */
-    SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_FRONTBUFFER, &data->pixels);
+    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_FRONTBUFFER, &data->pixels) < 0) {
+        if (created) {
+            SDL_SetWindowData(window, SDL_WINDOWTEXTUREDATA, NULL);
+            SDL_DestroyRenderer(data->renderer);
+            SDL_free(data);
+        }
+        return -1;
+    }
 
     /* Create framebuffer data */
     data->bytes_per_pixel = SDL_BYTESPERPIXEL(*format);
@@ -138,12 +147,19 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
 int PSP_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects, int numrects)
 {
     SDL_WindowTextureData *data;
+    void *next_pixels;
     data = SDL_GetWindowData(window, SDL_WINDOWTEXTUREDATA);
     if (!data || !data->renderer || !window->surface) {
         return -1;
     }
-    data->renderer->RenderPresent(data->renderer);
-    SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_BACKBUFFER, &window->surface->pixels);
+    /* The displayed buffer becomes the writable buffer after swap.
+     * Resolve it before presenting so failure never leaves a stale
+     * surface pointer after a successful swap. */
+    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_BACKBUFFER, &next_pixels) < 0 ||
+        data->renderer->RenderPresent(data->renderer) < 0) {
+        return -1;
+    }
+    window->surface->pixels = next_pixels;
     return 0;
 }
 
@@ -153,8 +169,9 @@ void PSP_DestroyWindowFramebuffer(_THIS, SDL_Window *window)
     if (!data || !data->renderer) {
         return;
     }
+    SDL_SetWindowData(window, SDL_WINDOWTEXTUREDATA, NULL);
     SDL_DestroyRenderer(data->renderer);
-    data->renderer = NULL;
+    SDL_free(data);
 }
 
 /* unused

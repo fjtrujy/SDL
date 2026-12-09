@@ -4295,7 +4295,9 @@ int SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
         return SDL_Unsupported();
     }
 
-    FlushRenderCommands(renderer); /* we need to render before we read the results. */
+    if (FlushRenderCommands(renderer) < 0) {
+        return -1;
+    }
 
     if (!format) {
         if (!renderer->target) {
@@ -4359,7 +4361,9 @@ void SDL_RenderPresent(SDL_Renderer *renderer)
 
     CHECK_RENDERER_MAGIC(renderer, );
 
-    FlushRenderCommands(renderer); /* time to send everything to the GPU! */
+    if (FlushRenderCommands(renderer) < 0) {
+        presented = SDL_FALSE;
+    } else
 
 #if DONT_DRAW_WHILE_HIDDEN
     /* Don't present while we're hidden */

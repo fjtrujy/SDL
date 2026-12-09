@@ -214,8 +214,8 @@ static int waitPendingGPUList(PSP_RenderData *data)
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void **out)
 {
     PSP_RenderData *rd;
-    if (r == NULL) {
-        return -1;
+    if (!r || !r->driverdata || !out) {
+        return SDL_InvalidParamError("PSP framebuffer query");
     }
     rd = r->driverdata;
     if (waitPendingGPUList(rd) < 0) {
@@ -229,7 +229,7 @@ int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void 
         *out = rd->backbuffer;
         return 0;
     }
-    return -1;
+    return SDL_InvalidParamError("which");
 }
 
 /* PRIVATE METHODS */
@@ -1976,11 +1976,13 @@ static int PSP_RenderPresent(SDL_Renderer *renderer)
             return -1;
         }
         emitRenderTarget(data, NULL);
+        /* The draw-buffer command is already emitted, even if its
+         * fence fails. Restore the logical target on the next queue. */
+        data->target_dirty = data->bound_target != NULL;
+        data->drawstate.dirty = SDL_TRUE;
         if (finishAndSyncGPUList(data) < 0) {
             return -1;
         }
-        data->target_dirty = data->bound_target != NULL;
-        data->drawstate.dirty = SDL_TRUE;
     }
 
     if (((data->vsync == 2) && (data->vblank_not_reached)) || // Dynamic
