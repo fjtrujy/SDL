@@ -73,6 +73,10 @@ typedef struct
     void *backbuffer;                /**< buffer presented to display */
     PSP_BlendInfo blendInfo;         /**< current blend info */
     PSP_DrawstateCache drawstate;
+    SDL_Texture *bound_target;
+    size_t target_capacity;
+    Uint64 texture_clock;
+    Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
     SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
@@ -81,6 +85,7 @@ typedef struct
 typedef enum
 {
     PSP_TEXTURE_RAM_LINEAR,
+    PSP_TEXTURE_RAM_SWIZZLED,
     PSP_TEXTURE_VRAM_LINEAR,
     PSP_TEXTURE_VRAM_SWIZZLED
 } PSP_TextureStorage;
@@ -89,6 +94,9 @@ typedef struct
 {
     void *data;              /**< Sole owned allocation, in the layout described by storage. */
     PSP_TextureStorage storage;
+    Uint64 last_used;
+    Uint64 last_submission;
+    SDL_bool locked;
     uint32_t textureWidth;   /**< Texture width (power of two). */
     uint32_t textureHeight;  /**< Texture height (power of two). */
     uint32_t width;          /**< Image width. */
@@ -404,34 +412,123 @@ static inline void unswizzle(const PSP_Texture *psp_tex, void *linearData)
     }
 }
 
-static inline void prepareTextureForUpload(SDL_Texture *texture)
+static SDL_bool textureInVRAM(const PSP_Texture *psp_tex)
 {
-    PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
-    void *swizzledData;
+    return psp_tex->storage == PSP_TEXTURE_VRAM_LINEAR ||
+           psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED;
+}
 
-    /* Updates already write back CPU changes. A resident target may have
-     * been written by the GE, so never write stale CPU cache lines over it. */
-    if (texture->access != SDL_TEXTUREACCESS_STATIC ||
-        psp_tex->storage != PSP_TEXTURE_RAM_LINEAR) {
-        return;
+static SDL_bool textureIsSwizzled(const PSP_Texture *psp_tex)
+{
+    return psp_tex->storage == PSP_TEXTURE_RAM_SWIZZLED ||
+           psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED;
+}
+
+static void touchTexture(PSP_RenderData *data, PSP_Texture *psp_tex)
+{
+    psp_tex->last_used = ++data->texture_clock;
+}
+
+/* Preserve the layout when moving an idle texture out of VRAM. */
+static int evictTexture(PSP_Texture *psp_tex)
+{
+    const SDL_bool swizzled = textureIsSwizzled(psp_tex);
+    const size_t size = swizzled ? psp_tex->swizzledSize : psp_tex->size;
+    void *ram = SDL_malloc(size);
+    if (!ram) {
+        return SDL_OutOfMemory();
     }
+    sceKernelDcacheInvalidateRange(psp_tex->data, size);
+    SDL_memcpy(ram, psp_tex->data, size);
+    sceKernelDcacheWritebackRange(ram, size);
+    vfree(psp_tex->data);
+    psp_tex->data = ram;
+    psp_tex->storage = swizzled ? PSP_TEXTURE_RAM_SWIZZLED : PSP_TEXTURE_RAM_LINEAR;
+    return 0;
+}
 
-    /* A swizzle tile is 16 bytes wide. Small textures whose power-of-two
-     * width is narrower than one tile must remain linear. */
-    if (psp_tex->swizzledPitch < psp_tex->pitch) {
-        return;
+/* Optional promotions never evict. Mandatory target allocation may evict
+ * after the command queue is synchronized. Prefer non-target victims,
+ * then the least recently used idle target. The current target is last. */
+static int makeTargetResident(SDL_Renderer *renderer, SDL_Texture *texture)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    PSP_Texture *psp_tex = texture->driverdata;
+    void *vram;
+
+    if (textureInVRAM(psp_tex)) {
+        return 0;
     }
-
-    swizzledData = vramalloc(psp_tex->swizzledSize);
-    if (!swizzledData) {
-        return;
+    while (vlargestblock() < psp_tex->size) {
+        SDL_Texture *candidate;
+        SDL_Texture *victim = NULL;
+        int best_priority = 3;
+        for (candidate = renderer->textures; candidate; candidate = candidate->next) {
+            PSP_Texture *other = candidate->driverdata;
+            int priority;
+            if (candidate == texture || !other || !textureInVRAM(other) || other->locked) {
+                continue;
+            }
+            priority = candidate == data->bound_target ? 2 : (candidate->access == SDL_TEXTUREACCESS_TARGET ? 1 : 0);
+            if (!victim || priority < best_priority ||
+                (priority == best_priority && other->last_used < ((PSP_Texture *)victim->driverdata)->last_used)) {
+                victim = candidate;
+                best_priority = priority;
+            }
+        }
+        if (!victim || evictTexture(victim->driverdata) < 0) {
+            return SDL_OutOfMemory();
+        }
     }
-
-    swizzle(psp_tex, swizzledData);
-    sceKernelDcacheWritebackRange(swizzledData, psp_tex->swizzledSize);
+    vram = vramalloc(psp_tex->size);
+    if (!vram) {
+        return SDL_OutOfMemory();
+    }
+    SDL_memcpy(vram, psp_tex->data, psp_tex->size);
+    sceKernelDcacheWritebackRange(vram, psp_tex->size);
     SDL_free(psp_tex->data);
-    psp_tex->data = swizzledData;
-    psp_tex->storage = PSP_TEXTURE_VRAM_SWIZZLED;
+    psp_tex->data = vram;
+    psp_tex->storage = PSP_TEXTURE_VRAM_LINEAR;
+    return 0;
+}
+
+static inline void prepareTextureForUpload(SDL_Renderer *renderer, SDL_Texture *texture)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
+    void *vram;
+    SDL_bool swizzled;
+    size_t size;
+
+    touchTexture(data, psp_tex);
+    /* Attempt promotion only once per queue. A failed first attempt may
+     * leave RAM referenced by a pending GE draw, so do not retry mid-queue. */
+    if (psp_tex->last_submission == data->submission_id) {
+        return;
+    }
+    psp_tex->last_submission = data->submission_id;
+    if (textureInVRAM(psp_tex) || psp_tex->locked ||
+        texture->access == SDL_TEXTUREACCESS_TARGET) {
+        return;
+    }
+
+    swizzled = texture->access == SDL_TEXTUREACCESS_STATIC &&
+               psp_tex->swizzledPitch >= psp_tex->pitch;
+    size = swizzled ? psp_tex->swizzledSize : psp_tex->size;
+    vram = vramalloc(size);
+    if (!vram) {
+        return;
+    }
+
+    if (swizzled && !textureIsSwizzled(psp_tex)) {
+        swizzle(psp_tex, vram);
+    } else {
+        SDL_memcpy(vram, psp_tex->data, size);
+    }
+    sceKernelDcacheWritebackRange(vram, size);
+    SDL_free(psp_tex->data);
+    psp_tex->data = vram;
+    psp_tex->storage = swizzled ? PSP_TEXTURE_VRAM_SWIZZLED : PSP_TEXTURE_VRAM_LINEAR;
 }
 
 static inline int prepareTextureForDownload(SDL_Texture *texture)
@@ -439,8 +536,8 @@ static inline int prepareTextureForDownload(SDL_Texture *texture)
     PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
     void *linearData;
 
-    if (psp_tex->storage != PSP_TEXTURE_VRAM_SWIZZLED) {
-        if (texture->access == SDL_TEXTUREACCESS_TARGET) {
+    if (!textureIsSwizzled(psp_tex)) {
+        if (texture->access == SDL_TEXTUREACCESS_TARGET && textureInVRAM(psp_tex)) {
             sceKernelDcacheInvalidateRange(psp_tex->data, psp_tex->size);
         }
         return 0;
@@ -451,9 +548,15 @@ static inline int prepareTextureForDownload(SDL_Texture *texture)
         return SDL_OutOfMemory();
     }
 
-    sceKernelDcacheInvalidateRange(psp_tex->data, psp_tex->swizzledSize);
+    if (textureInVRAM(psp_tex)) {
+        sceKernelDcacheInvalidateRange(psp_tex->data, psp_tex->swizzledSize);
+    }
     unswizzle(psp_tex, linearData);
-    vfree(psp_tex->data);
+    if (textureInVRAM(psp_tex)) {
+        vfree(psp_tex->data);
+    } else {
+        SDL_free(psp_tex->data);
+    }
     psp_tex->data = linearData;
     psp_tex->storage = PSP_TEXTURE_RAM_LINEAR;
     /* linearData was just written by the CPU; do not invalidate it. */
@@ -666,6 +769,7 @@ static SDL_bool PSP_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMode blen
 
 static int PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture)
 {
+    PSP_RenderData *data = renderer->driverdata;
     PSP_Texture *psp_tex = (PSP_Texture *)SDL_calloc(1, sizeof(PSP_Texture));
 
     if (!psp_tex) {
@@ -684,21 +788,28 @@ static int PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture)
     psp_tex->size = getMemorySize(psp_tex->width, psp_tex->height, psp_tex->format);
     psp_tex->swizzledSize = getMemorySize(psp_tex->swizzledWidth, psp_tex->swizzledHeight, psp_tex->format);
 
+    if (texture->access == SDL_TEXTUREACCESS_TARGET && psp_tex->size > data->target_capacity) {
+        SDL_free(psp_tex);
+        return SDL_SetError("PSP render target cannot fit in VRAM");
+    }
+
     if (texture->access != SDL_TEXTUREACCESS_STATIC) {
         psp_tex->storage = PSP_TEXTURE_VRAM_LINEAR;
         psp_tex->data = vramalloc(psp_tex->size);
-        if (!psp_tex->data) {
-            SDL_free(psp_tex);
-            return SDL_OutOfMemory();
+        if (psp_tex->data) {
+            sceKernelDcacheInvalidateRange(psp_tex->data, psp_tex->size);
         }
-    } else {
+    }
+    if (!psp_tex->data) {
         psp_tex->storage = PSP_TEXTURE_RAM_LINEAR;
         psp_tex->data = SDL_calloc(1, psp_tex->size);
         if (!psp_tex->data) {
             SDL_free(psp_tex);
             return SDL_OutOfMemory();
         }
+        sceKernelDcacheWritebackRange(psp_tex->data, psp_tex->size);
     }
+    touchTexture(data, psp_tex);
     texture->driverdata = psp_tex;
 
     return 0;
@@ -718,6 +829,7 @@ static int PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
         (void *)((Uint8 *)psp_tex->data + rect->y * psp_tex->pitch +
                  rect->x * SDL_BYTESPERPIXEL(texture->format));
     *pitch = psp_tex->pitch;
+    psp_tex->locked = SDL_TRUE;
 
     return 0;
 }
@@ -727,6 +839,7 @@ static void PSP_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *texture)
     PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
     sceKernelDcacheWritebackRange(psp_tex->data, psp_tex->size);
+    psp_tex->locked = SDL_FALSE;
 }
 
 static int PSP_UpdateTexture(SDL_Renderer *renderer, SDL_Texture *texture,
@@ -771,10 +884,8 @@ static void PSP_SetTextureScaleMode(SDL_Renderer *renderer, SDL_Texture *texture
     psp_tex->filter = guScaleMode;
 }
 
-static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
+static int bindRenderTarget(PSP_RenderData *data, SDL_Texture *texture)
 {
-    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
-
     if (startGPUList(data) < 0) {
         return -1;
     }
@@ -783,13 +894,51 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         sceGuDrawBuffer(psp_tex->format, vrelptr(psp_tex->data), psp_tex->width);
         data->drawstate.drawablew = texture->w;
         data->drawstate.drawableh = texture->h;
+        touchTexture(data, psp_tex);
     } else {
         sceGuDrawBuffer(data->drawBufferFormat, vrelptr(data->frontbuffer), PSP_FRAME_BUFFER_WIDTH);
         data->drawstate.drawablew = PSP_SCREEN_WIDTH;
         data->drawstate.drawableh = PSP_SCREEN_HEIGHT;
     }
     data->drawstate.dirty = SDL_TRUE;
-    return finishAndSyncGPUList(data);
+    if (finishAndSyncGPUList(data) < 0) {
+        return -1;
+    }
+    data->bound_target = texture;
+    return 0;
+}
+
+static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
+{
+    PSP_RenderData *data = renderer->driverdata;
+    SDL_Texture *previous = data->bound_target;
+
+    if (texture && makeTargetResident(renderer, texture) < 0) {
+        /* SDL has already assigned renderer->target. Restore the actual
+         * binding on failure, including when the old target was evicted. */
+        if (previous && !textureInVRAM(previous->driverdata)) {
+            if (makeTargetResident(renderer, previous) < 0 ||
+                bindRenderTarget(data, previous) < 0) {
+                /* If even recovery allocation fails, the screen is the
+                 * only target whose storage is guaranteed to remain valid. */
+                bindRenderTarget(data, NULL);
+                previous = NULL;
+                renderer->viewport = renderer->viewport_backup;
+                renderer->clip_rect = renderer->clip_rect_backup;
+                renderer->clipping_enabled = renderer->clipping_enabled_backup;
+                renderer->scale = renderer->scale_backup;
+                renderer->logical_w = renderer->logical_w_backup;
+                renderer->logical_h = renderer->logical_h_backup;
+            }
+        }
+        renderer->target = previous;
+        return SDL_OutOfMemory();
+    }
+    if (bindRenderTarget(data, texture) < 0) {
+        renderer->target = data->bound_target;
+        return -1;
+    }
+    return 0;
 }
 
 static int PSP_QueueSetViewport(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
@@ -1062,6 +1211,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
 
+    ++data->submission_id;
     sceKernelDcacheWritebackRange(vertices, vertsize);
     if (startGPUList(data) < 0) {
         return -1;
@@ -1283,12 +1433,12 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 break;
             }
             PSP_OffsetVertTV(&data->drawstate, verts, count);
-            prepareTextureForUpload(texture);
+            prepareTextureForUpload(renderer, texture);
 
-            tbw = psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED ? psp_tex->swizzledWidth : psp_tex->width;
+            tbw = textureIsSwizzled(psp_tex) ? psp_tex->swizzledWidth : psp_tex->width;
             twp = psp_tex->data;
 
-            sceGuTexMode(psp_tex->format, 0, 0, psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED);
+            sceGuTexMode(psp_tex->format, 0, 0, textureIsSwizzled(psp_tex));
             sceGuTexImage(0, psp_tex->textureWidth, psp_tex->textureHeight, tbw, twp);
             sceGuTexFilter(psp_tex->filter, psp_tex->filter);
             sceGuEnable(GU_TEXTURE_2D);
@@ -1352,12 +1502,12 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                 PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
                 PSP_OffsetVertTCV(&data->drawstate, (VertTCV *)verts, count);
-                prepareTextureForUpload(texture);
+                prepareTextureForUpload(renderer, texture);
 
-                tbw = psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED ? psp_tex->swizzledWidth : psp_tex->width;
+                tbw = textureIsSwizzled(psp_tex) ? psp_tex->swizzledWidth : psp_tex->width;
                 twp = psp_tex->data;
 
-                sceGuTexMode(psp_tex->format, 0, 0, psp_tex->storage == PSP_TEXTURE_VRAM_SWIZZLED);
+                sceGuTexMode(psp_tex->format, 0, 0, textureIsSwizzled(psp_tex));
                 sceGuTexImage(0, psp_tex->textureWidth, psp_tex->textureHeight, tbw, twp);
                 sceGuTexFilter(psp_tex->filter, psp_tex->filter);
                 sceGuEnable(GU_TEXTURE_2D);
@@ -1423,10 +1573,10 @@ static void PSP_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *texture)
         return;
     }
 
-    if (psp_tex->storage == PSP_TEXTURE_RAM_LINEAR) {
-        SDL_free(psp_tex->data);
-    } else {
+    if (textureInVRAM(psp_tex)) {
         vfree(psp_tex->data);
+    } else {
+        SDL_free(psp_tex->data);
     }
     SDL_free(psp_tex);
     texture->driverdata = NULL;
@@ -1484,6 +1634,17 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     bufferSize = getMemorySize(PSP_FRAME_BUFFER_WIDTH, PSP_SCREEN_HEIGHT, data->drawBufferFormat);
     data->frontbuffer = vramalloc(bufferSize);
     data->backbuffer = vramalloc(bufferSize);
+    if (!data->frontbuffer || !data->backbuffer) {
+        if (data->frontbuffer) {
+            vfree(data->frontbuffer);
+        }
+        if (data->backbuffer) {
+            vfree(data->backbuffer);
+        }
+        SDL_free(data);
+        return SDL_OutOfMemory();
+    }
+    data->target_capacity = vlargestblock();
 
     sceGuInit();
     sceGuStart(GU_DIRECT, data->guList);
