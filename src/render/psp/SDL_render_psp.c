@@ -125,7 +125,6 @@ typedef enum
 
 struct PSP_Texture
 {
-    PSP_Texture *retired_next;
     void *data;              /**< Sole owned allocation, in the layout described by storage. */
     PSP_TextureStorage storage;
     Uint64 last_used;
@@ -143,6 +142,7 @@ struct PSP_Texture
     uint32_t swizzledSize;   /**< Swizzled image size in bytes. */
     uint8_t format;          /**< Image format - one of ::pgePixelFormat. */
     uint8_t filter;          /**< Image filter - one of GU_NEAREST or GU_LINEAR. */
+    PSP_Texture *retired_next;
 };
 
 typedef struct
@@ -1053,12 +1053,24 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
 {
     VertTV *verts;
     const int sliceWidth = spriteSliceWidth(renderer);
-    const float slices = SDL_ceilf(dstrect->w / sliceWidth);
+    float slices;
     size_t verticesCount;
 
     if (!texture || !(dstrect->w > 0.0f) || !(dstrect->h > 0.0f)) {
         return SDL_SetError("Invalid PSP sprite rectangle");
     }
+    /* Ordinary sprites fit in a single slice. Preserve the general
+     * calculation for wider and subpixel-width rectangles. */
+    if (dstrect->w >= 1.0f && dstrect->w <= (float)sliceWidth) {
+        verts = allocateVertices(renderer, 2, sizeof(VertTV), &cmd->data.draw.first);
+        if (!verts) {
+            return -1;
+        }
+        fillSpriteVertices(verts, 1, sliceWidth, srcrect, dstrect);
+        cmd->data.draw.count = 2;
+        return 0;
+    }
+    slices = SDL_ceilf(dstrect->w / sliceWidth);
     if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
         return SDL_OutOfMemory();
     }
