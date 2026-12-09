@@ -1235,6 +1235,63 @@ SDL_FORCE_INLINE SDL_bool modulationPrefix(const SDL_RenderCommand *first,
     return SDL_FALSE;
 }
 
+/* IEEE binary32: after shifting the significand according to the
+ * exponent, bit 23 is the half-unit bit. Reject non-finite/out-of-range
+ * coordinates and all fractional phases other than exactly one half. */
+SDL_FORCE_INLINE SDL_bool spriteHalfPhase(float x)
+{
+    Uint32 bits;
+    unsigned exponent;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    exponent = (bits >> 23) & 255u;
+    return exponent >= 126u && exponent <= 138u &&
+           (((((bits & 0x7fffffu) | 0x800000u) << (exponent - 126u))) & 0xffffffu) == 0x800000u;
+}
+
+/* At native horizontal scale, exact half-pixel X puts the GE sample
+ * on an integral U boundary. Interpolation can round below that tie,
+ * including with vertical scaling. A 1/16-texel positive U bias fixes
+ * the measured nearest-neighbor tie without changing geometry. The
+ * final viewport must preserve the phase and native span. */
+SDL_FORCE_INLINE SDL_bool spritePairNeedsBias(const VertTV *v, float dx)
+{
+    const float x = v[0].x;
+    if (spriteHalfPhase(x)) {
+        const float u = v[0].u;
+        const float end = v[1].u;
+        const float a = x + dx;
+        const float b = v[1].x + dx;
+        if (u >= 0.0f && end <= 512.0f && end > u &&
+            u == (float)(int)u && end == (float)(int)end &&
+            v[1].x - x == end - u && b - a == end - u &&
+            spriteHalfPhase(a)) {
+            return SDL_TRUE;
+        }
+    }
+    return SDL_FALSE;
+}
+
+static __attribute__((noinline)) void biasDirectSprites(const PSP_DrawstateCache *state,
+                                                       VertTV *verts, size_t count)
+{
+    VertTV *v = __builtin_assume_aligned(verts, 4);
+    const VertTV *end = v + count;
+    const float dx = (float)state->viewport.x;
+    SDL_bool modified = SDL_FALSE;
+    for (; v != end; v += 2) {
+        if (spritePairNeedsBias(v, dx)) {
+            v[0].u += 1.0f / 16.0f;
+            v[1].u += 1.0f / 16.0f;
+            modified = SDL_TRUE;
+        }
+    }
+    /* The viewport translation writes back the entire range when
+     * needed; otherwise publish our edits before submitting the draw. */
+    if (modified && !state->viewport.x && !state->viewport.y) {
+        sceKernelDcacheWritebackRange(verts, count * sizeof(*verts));
+    }
+}
+
 /* Only called after a compatible dense prefix is established.
  * Do not change the command stream until a usable expansion is available. */
 static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData *data,
@@ -1253,6 +1310,7 @@ static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData 
     const float dy = (float)data->drawstate.viewport.y;
     VertTCV *out;
     const size_t first_offset = first->data.draw.first;
+    const PSP_Texture *texture = first->data.draw.texture->driverdata;
 
     limit = SDL_min(limit - data->modulation_used, PSP_MODULATION_BATCH_VERTICES);
     if (count > limit) {
@@ -1294,6 +1352,8 @@ static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData 
     for (;;) {
         const VertTV *src = __builtin_assume_aligned(vertices + draw->data.draw.first, 4);
         const VertTV *stop = src + draw->data.draw.count;
+        const VertTV *original = src;
+        VertTCV *colored = out;
         const Uint32 color = GU_RGBA(draw->data.draw.r, draw->data.draw.g, draw->data.draw.b, draw->data.draw.a);
         if (dx != 0.0f || dy != 0.0f) {
             for (; src != stop; ++src, ++out) {
@@ -1312,6 +1372,14 @@ static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData 
                 out->x = src->x;
                 out->y = src->y;
                 out->z = src->z;
+            }
+        }
+        if (texture->filter == GU_NEAREST) {
+            for (; original != stop; original += 2, colored += 2) {
+                if (spritePairNeedsBias(original, dx)) {
+                    colored[0].u += 1.0f / 16.0f;
+                    colored[1].u += 1.0f / 16.0f;
+                }
             }
         }
         if (draw == end) {
@@ -1599,6 +1667,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
                     cmd = finalcmd;
                     break;
                 }
+            }
+            if (psp_tex->filter == GU_NEAREST) {
+                biasDirectSprites(&data->drawstate, verts, count);
             }
             PSP_OffsetVertTV(&data->drawstate, verts, count);
             prepareTextureForUpload(renderer, texture);
