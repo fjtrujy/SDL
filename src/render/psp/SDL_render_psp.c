@@ -133,12 +133,6 @@ typedef struct
     float x, y, z;
 } __attribute__((packed)) VertTV;
 
-typedef struct
-{
-    int width;
-    int height;
-} SliceSize;
-
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void **out)
 {
     PSP_RenderData *rd;
@@ -265,103 +259,37 @@ static inline uint8_t currentDrawBufferFormat(SDL_Renderer *renderer)
     }
 }
 
-static inline int calculateBestSliceSizeForSprite(SDL_Renderer *renderer, const SDL_FRect *dstrect, SliceSize *sliceSize, SliceSize *sliceDimension)
+static inline int spriteSliceWidth(SDL_Renderer *renderer)
 {
-    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
-
-    // We split in blocks of (64 x destiny height) when 16 bits per color
-    // or (32 x destiny height) when 32 bits per color
-
-    switch (currentDrawBufferFormat(renderer)) {
-    case GU_PSM_5650:
-    case GU_PSM_5551:
-    case GU_PSM_4444:
-        sliceSize->width = dstrect->w > 64 ? 64 : dstrect->w;
-        break;
-    case GU_PSM_8888:
-        sliceSize->width = dstrect->w > 32 ? 32 : dstrect->w;
-        break;
-    default:
-        return -1;
-    }
-    sliceSize->height = dstrect->h;
-
-    sliceDimension->width = SDL_ceilf(dstrect->w / sliceSize->width);
-    sliceDimension->height = SDL_ceilf(dstrect->h / sliceSize->height);
-
-    return 0;
+    /* Each horizontal slice spans up to 128 bytes of framebuffer. */
+    return currentDrawBufferFormat(renderer) == GU_PSM_8888 ? 32 : 64;
 }
 
-static inline void fillSingleSliceVertices(VertTV *vertices, const SDL_Rect *srcrect, const SDL_FRect *dstrect)
+static void fillSpriteVertices(VertTV *verts, size_t slices, int sliceWidth,
+                               const SDL_Rect *src, const SDL_FRect *dst)
 {
-    vertices[0].x = dstrect->x;
-    vertices[0].y = dstrect->y;
-    vertices[0].z = 0.0f;
-    vertices[0].u = srcrect->x;
-    vertices[0].v = srcrect->y;
+    size_t i;
+    float x = dst->x;
+    float u = (float)src->x;
+    const float ratio = slices > 1 ? (float)src->w / dst->w : 0.0f;
 
-    vertices[1].x = dstrect->x + dstrect->w;
-    vertices[1].y = dstrect->y + dstrect->h;
-    vertices[1].z = 0.0f;
-    vertices[1].u = srcrect->x + srcrect->w;
-    vertices[1].v = srcrect->y + srcrect->h;
-}
-
-static inline void fillSpriteVertices(VertTV *vertices, SliceSize *dimensions, SliceSize *sliceSize,
-                                      const SDL_Rect *srcrect, const SDL_FRect *dstrect)
-{
-
-    int i, j;
-    int remainingWidth, remainingHeight;
-    int hasRemainingWidth, hasRemainingHeight;
-    float srcrectRateWidth, srcrectRateHeight;
-    float srcWidth, srcHeight;
-    float remainingSrcWidth, remainingSrcHeight;
-
-    // For avoiding division by zero
-    if (dimensions->width == 1 && dimensions->height == 1) {
-        fillSingleSliceVertices(vertices, srcrect, dstrect);
-        return;
-    }
-
-    remainingWidth = (int)dstrect->w % sliceSize->width;
-    remainingHeight = (int)dstrect->h % sliceSize->height;
-    hasRemainingWidth = remainingWidth > 0;
-    hasRemainingHeight = remainingHeight > 0;
-    srcrectRateWidth = sliceSize->width / (float)dstrect->w;
-    srcrectRateHeight = sliceSize->height / (float)dstrect->h;
-    srcWidth = srcrect->w * srcrectRateWidth;
-    srcHeight = srcrect->h * srcrectRateHeight;
-    remainingSrcWidth = srcrect->w - (srcWidth * (dimensions->width - 1));
-    remainingSrcHeight = srcrect->h - (srcHeight * (dimensions->height - 1));
-
-    for (i = 0; i < dimensions->width; i++) {
-        for (j = 0; j < dimensions->height; j++) {
-            uint8_t currentIndex = (i * dimensions->height + j) * 2;
-            vertices[currentIndex].u = srcrect->x + i * srcWidth;
-            vertices[currentIndex].v = srcrect->y + j * srcHeight;
-            vertices[currentIndex].x = dstrect->x + i * sliceSize->width;
-            vertices[currentIndex].y = dstrect->y + j * sliceSize->height;
-            vertices[currentIndex].z = 0;
-
-            if (i == dimensions->width - 1 && hasRemainingWidth) {
-                vertices[currentIndex + 1].u = vertices[currentIndex].u + remainingSrcWidth;
-                vertices[currentIndex + 1].x = vertices[currentIndex].x + remainingWidth;
-            } else {
-                vertices[currentIndex + 1].u = vertices[currentIndex].u + srcWidth;
-                vertices[currentIndex + 1].x = vertices[currentIndex].x + sliceSize->width;
-            }
-
-            if (j == dimensions->height - 1 && hasRemainingHeight) {
-                vertices[currentIndex + 1].v = vertices[currentIndex].v + remainingSrcHeight;
-                vertices[currentIndex + 1].y = vertices[currentIndex].y + remainingHeight;
-            } else {
-                vertices[currentIndex + 1].v = vertices[currentIndex].v + srcHeight;
-                vertices[currentIndex + 1].y = vertices[currentIndex].y + sliceSize->height;
-            }
-
-            vertices[currentIndex + 1].z = 0;
-        }
+    for (i = 0; i < slices; ++i, verts += 2) {
+        const SDL_bool last = i == slices - 1;
+        const float offset = (float)(i + 1) * sliceWidth;
+        const float nextX = last ? dst->x + dst->w : dst->x + offset;
+        const float nextU = last ? (float)(src->x + src->w) : src->x + offset * ratio;
+        verts[0].x = x;
+        verts[0].y = dst->y;
+        verts[0].z = 0.0f;
+        verts[0].u = u;
+        verts[0].v = (float)src->y;
+        verts[1].x = nextX;
+        verts[1].y = dst->y + dst->h;
+        verts[1].z = 0.0f;
+        verts[1].u = nextU;
+        verts[1].v = (float)(src->y + src->h);
+        x = nextX;
+        u = nextU;
     }
 }
 
@@ -846,9 +774,24 @@ static int PSP_QueueSetViewport(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
     return 0; /* nothing to do in this backend. */
 }
 
+static void *allocateVertices(SDL_Renderer *renderer, size_t count, size_t stride, size_t *offset)
+{
+    size_t bytes;
+    /* SDL_AllocateRenderVertices grows its backing buffer by doubling.
+     * Keep the request below the largest representable power of two. */
+    const size_t limit = SDL_SIZE_MAX / 2 + 1;
+    if (SDL_size_mul_overflow(count, stride, &bytes) ||
+        renderer->vertex_data_used > limit - 4 ||
+        bytes > limit - 4 - renderer->vertex_data_used) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    return SDL_AllocateRenderVertices(renderer, bytes, 4, offset);
+}
+
 static int PSP_QueueDrawPoints(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FPoint *points, int count)
 {
-    VertV *verts = (VertV *)SDL_AllocateRenderVertices(renderer, count * sizeof(VertV), 4, &cmd->data.draw.first);
+    VertV *verts = (VertV *)allocateVertices(renderer, count, sizeof(VertV), &cmd->data.draw.first);
     int i;
 
     if (!verts) {
@@ -878,7 +821,7 @@ static int PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL
     size_indices = indices ? size_indices : 0;
 
     if (texture) {
-        VertTCV *vertices = (VertTCV *)SDL_AllocateRenderVertices(renderer, count * sizeof(VertTCV), 4, &cmd->data.draw.first);
+        VertTCV *vertices = (VertTCV *)allocateVertices(renderer, count, sizeof(VertTCV), &cmd->data.draw.first);
 
         if (!vertices) {
             return -1;
@@ -916,7 +859,7 @@ static int PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL
         }
 
     } else {
-        VertCV *vertices = (VertCV *)SDL_AllocateRenderVertices(renderer, count * sizeof(VertCV), 4, &cmd->data.draw.first);
+        VertCV *vertices = (VertCV *)allocateVertices(renderer, count, sizeof(VertCV), &cmd->data.draw.first);
 
         if (!vertices) {
             return -1;
@@ -953,7 +896,8 @@ static int PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL
 
 static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FRect *rects, int count)
 {
-    VertV *verts = (VertV *)SDL_AllocateRenderVertices(renderer, count * 2 * sizeof(VertV), 4, &cmd->data.draw.first);
+    const size_t verticesCount = (size_t)count * 2;
+    VertV *verts = (VertV *)allocateVertices(renderer, verticesCount, sizeof(VertV), &cmd->data.draw.first);
     int i;
 
     if (verts == NULL) {
@@ -973,7 +917,7 @@ static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, co
     }
 
     // Update the vertex count
-    cmd->data.draw.count = count * 2;
+    cmd->data.draw.count = verticesCount;
 
     return 0;
 }
@@ -982,24 +926,22 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
                          const SDL_Rect *srcrect, const SDL_FRect *dstrect)
 {
     VertTV *verts;
-    uint8_t verticesCount;
+    const int sliceWidth = spriteSliceWidth(renderer);
+    const float slices = SDL_ceilf(dstrect->w / sliceWidth);
+    size_t verticesCount;
 
-    SliceSize sliceSize, sliceDimension;
-
-    // In this function texture must be created
-    if (!texture)
+    if (!texture || !(dstrect->w > 0.0f) || !(dstrect->h > 0.0f)) {
+        return SDL_SetError("Invalid PSP sprite rectangle");
+    }
+    if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
+        return SDL_OutOfMemory();
+    }
+    verticesCount = (size_t)slices * 2;
+    verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
+    if (!verts) {
         return -1;
-
-    if (calculateBestSliceSizeForSprite(renderer, dstrect, &sliceSize, &sliceDimension))
-        return -1;
-
-    verticesCount = sliceDimension.width * sliceDimension.height * 2;
-    verts = (VertTV *)SDL_AllocateRenderVertices(renderer, verticesCount * sizeof(VertTV), 4, &cmd->data.draw.first);
-    if (verts == NULL)
-        return -1;
-
-    fillSpriteVertices(verts, &sliceDimension, &sliceSize, srcrect, dstrect);
-
+    }
+    fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
     cmd->data.draw.count = verticesCount;
 
     return 0;
@@ -1123,6 +1065,46 @@ static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd
     return 0;
 }
 
+/* PRIM encodes the vertex count in 16 bits. Split independent
+ * primitives only at complete primitive boundaries; a line strip needs
+ * its last vertex repeated at the start of the next chunk. The caller
+ * has already reserved space for the first draw and its state changes. */
+static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
+                        size_t count, const void *vertices, size_t stride)
+{
+    const Uint8 *verts = vertices;
+    size_t limit = MAX_VERTICES;
+    size_t overlap = 0;
+
+    switch (primitive) {
+    case GU_SPRITES:
+    case GU_LINES:
+        limit -= limit % 2;
+        break;
+    case GU_TRIANGLES:
+        limit -= limit % 3;
+        break;
+    case GU_LINE_STRIP:
+        overlap = 1;
+        break;
+    default:
+        break;
+    }
+
+    while (count > limit) {
+        sceGuDrawArray(primitive, vtype, (int)limit, NULL, verts);
+        verts += (limit - overlap) * stride;
+        count -= limit - overlap;
+        if (reserveGPUListSpace(data, GPU_DRAW_BUDGET_BYTES) < 0) {
+            return -1;
+        }
+    }
+    if (count) {
+        sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+    }
+    return 0;
+}
+
 static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
@@ -1214,7 +1196,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
-            sceGuDrawArray(GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+            if (drawVertices(data, GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                return -1;
+            }
             cmd = finalcmd;
 
             break;
@@ -1255,7 +1239,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
-            sceGuDrawArray(gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+            if (drawVertices(data, gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                return -1;
+            }
             cmd = finalcmd;
 
             break;
@@ -1292,7 +1278,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             PSP_OffsetVertV(&data->drawstate, verts, count);
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
-            sceGuDrawArray(GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+            if (drawVertices(data, GU_SPRITES, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                return -1;
+            }
             cmd = finalcmd;
 
             break;
@@ -1348,7 +1336,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
-            sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, 0, verts);
+            if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                return -1;
+            }
             sceGuDisable(GU_TEXTURE_2D);
 
             cmd = finalcmd;
@@ -1416,7 +1406,9 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
             
             setShadeModel(data, GU_SMOOTH);
             setBlendMode(data, thisblend);
-            sceGuDrawArray(GU_TRIANGLES, vtype, count, 0, verts);
+            if (drawVertices(data, GU_TRIANGLES, vtype, count, verts, structSize) < 0) {
+                return -1;
+            }
 
             if (texture != NULL) {
                 sceGuDisable(GU_TEXTURE_2D);
