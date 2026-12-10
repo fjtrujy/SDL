@@ -51,10 +51,7 @@
 typedef struct
 {
     SDL_Renderer *renderer;
-    SDL_Texture *texture;
-    void *pixels;
-    int pitch;
-    int bytes_per_pixel;
+    Uint32 format;
 } SDL_WindowTextureData;
 
 int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint32 *format, void **pixels, int *pitch)
@@ -66,7 +63,7 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
 
     SDL_GetWindowSizeInPixels(window, &w, &h);
 
-    if (w != PSP_SCREEN_WIDTH) {
+    if (w != PSP_SCREEN_WIDTH || h > PSP_SCREEN_HEIGHT) {
         return SDL_SetError("Unexpected window size");
     }
 
@@ -101,6 +98,10 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
 
         SDL_SetWindowData(window, SDL_WINDOWTEXTUREDATA, data);
         data->renderer = renderer;
+        /* The native surface aliases the GU draw buffer, not a texture.
+           Keep the format of that allocation for subsequent surface queries. */
+        data->format = SDL_GetWindowPixelFormat(window) == SDL_PIXELFORMAT_BGR565
+                           ? SDL_PIXELFORMAT_BGR565 : SDL_PIXELFORMAT_XBGR8888;
         created = SDL_TRUE;
     } else {
         if (SDL_GetRendererInfo(data->renderer, &info) == -1) {
@@ -108,19 +109,10 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
         }
     }
 
-    /* Find the first format without an alpha channel */
-    *format = info.texture_formats[0];
-
-    for (i = 0; i < (int)info.num_texture_formats; ++i) {
-        if (!SDL_ISPIXELFORMAT_FOURCC(info.texture_formats[i]) &&
-            !SDL_ISPIXELFORMAT_ALPHA(info.texture_formats[i])) {
-            *format = info.texture_formats[i];
-            break;
-        }
-    }
+    *format = data->format;
 
     /* get the PSP renderer's "private" data */
-    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_FRONTBUFFER, &data->pixels) < 0) {
+    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_FRONTBUFFER, pixels) < 0) {
         if (created) {
             SDL_SetWindowData(window, SDL_WINDOWTEXTUREDATA, NULL);
             SDL_DestroyRenderer(data->renderer);
@@ -129,14 +121,8 @@ int PSP_CreateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window, Uint
         return -1;
     }
 
-    /* Create framebuffer data */
-    data->bytes_per_pixel = SDL_BYTESPERPIXEL(*format);
-    /* since we point directly to VRAM's frontbuffer, we have to use
-       the upscaled pitch of 512 width - since PSP requires all textures to be
-       powers of 2. */
-    data->pitch = 512 * data->bytes_per_pixel;
-    *pixels = data->pixels;
-    *pitch = data->pitch;
+    /* The native framebuffer has a padded stride of 512 pixels. */
+    *pitch = PSP_FRAME_BUFFER_WIDTH * SDL_BYTESPERPIXEL(*format);
 
     /* Make sure we're not double-scaling the viewport */
     SDL_RenderSetViewport(data->renderer, NULL);
@@ -542,6 +528,8 @@ void PSP_RestoreWindow(_THIS, SDL_Window *window)
 }
 void PSP_DestroyWindow(_THIS, SDL_Window *window)
 {
+    SDL_free(window->driverdata);
+    window->driverdata = NULL;
 }
 
 /*****************************************************************************/
