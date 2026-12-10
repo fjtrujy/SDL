@@ -30,7 +30,6 @@
 #include <pspdisplay.h>
 #include <pspgu.h>
 #include <pspthreadman.h>
-#include <pspintrman.h>
 #include <psputils.h>
 #include <vram.h>
 
@@ -109,7 +108,7 @@ typedef struct
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
-    SDL_bool vblank_not_reached; /**< whether vblank wasn't reached */
+    unsigned int last_vblank;
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
     SDL_bool defer_target_flush;
@@ -233,13 +232,6 @@ int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void 
 }
 
 /* PRIVATE METHODS */
-static void psp_on_vblank(u32 sub, PSP_RenderData *data)
-{
-    if (data) {
-        data->vblank_not_reached = SDL_FALSE;
-    }
-}
-
 static inline unsigned int getMemorySize(unsigned int width, unsigned int height, unsigned int psm)
 {
     switch (psm) {
@@ -1956,11 +1948,16 @@ static int PSP_RenderPresent(SDL_Renderer *renderer)
         }
     }
 
-    if (((data->vsync == 2) && (data->vblank_not_reached)) || // Dynamic
-        (data->vsync == 1)) {                                 // Normal VSync
+    if (data->vsync == 2) {
+        unsigned int vblank = sceDisplayGetVcount();
+        if (vblank == data->last_vblank) {
+            sceDisplayWaitVblankStart();
+            vblank = sceDisplayGetVcount();
+        }
+        data->last_vblank = vblank;
+    } else if (data->vsync == 1) {
         sceDisplayWaitVblankStart();
     }
-    data->vblank_not_reached = SDL_TRUE;
 
     data->backbuffer = data->frontbuffer;
     data->frontbuffer = vabsptr(sceGuSwapBuffers());
@@ -2008,8 +2005,6 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
     if (data) {
-        sceKernelDisableSubIntr(PSP_VBLANK_INT, 0);
-        sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, 0);
         /* Retry a transient failure at the final ownership boundary.
          * On a persistent GE failure, deliberately retain GPU-owned
          * storage instead of recycling memory that may still be read. */
@@ -2030,11 +2025,27 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
     }
 }
 
+static void PSP_UpdateVSync(PSP_RenderData *data, SDL_RendererInfo *info, int vsync)
+{
+    SDL_bool dynamicVsync = SDL_GetHintBoolean(SDL_HINT_PSP_DYNAMIC_VSYNC, SDL_FALSE);
+    uint8_t mode = vsync ? (dynamicVsync ? 2 : 1) : 0;
+
+    /* Count VBlanks since the last presentation, without owning an
+     * interrupt handler or sharing state with interrupt context. */
+    if (mode == 2 && data->vsync != 2) {
+        data->last_vblank = sceDisplayGetVcount();
+    }
+    data->vsync = mode;
+    if (vsync) {
+        info->flags |= SDL_RENDERER_PRESENTVSYNC;
+    } else {
+        info->flags &= ~SDL_RENDERER_PRESENTVSYNC;
+    }
+}
+
 static int PSP_SetVSync(SDL_Renderer *renderer, const int vsync)
 {
-    PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
-    SDL_bool dynamicVsync = SDL_GetHintBoolean(SDL_HINT_PSP_DYNAMIC_VSYNC, SDL_FALSE);
-    data->vsync = vsync ? (dynamicVsync ? 2 : 1) : 0;
+    PSP_UpdateVSync(renderer->driverdata, &renderer->info, vsync);
     return 0;
 }
 
@@ -2042,7 +2053,6 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
 {
     PSP_RenderData *data;
     uint32_t bufferSize = 0;
-    SDL_bool dynamicVsync;
 
     if (gu_quarantined) {
         return SDL_SetError("PSP GU ownership quarantined after a failed fence");
@@ -2134,15 +2144,6 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceDisplayWaitVblankStart();
     sceGuDisplay(GU_TRUE);
 
-    /* Improve performance when VSYC is enabled and it is not reaching the 60 FPS */
-    dynamicVsync = SDL_GetHintBoolean(SDL_HINT_PSP_DYNAMIC_VSYNC, SDL_FALSE);
-    data->vsync = flags & SDL_RENDERER_PRESENTVSYNC ? (dynamicVsync ? 2 : 1) : 0;
-    if (data->vsync == 2) {
-        sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, 0, psp_on_vblank, data);
-        sceKernelEnableSubIntr(PSP_VBLANK_INT, 0);
-    }
-    data->vblank_not_reached = SDL_TRUE;
-
     renderer->WindowEvent = PSP_WindowEvent;
     renderer->SupportsBlendMode = PSP_SupportsBlendMode;
     renderer->CreateTexture = PSP_CreateTexture;
@@ -2167,6 +2168,7 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     renderer->info = PSP_RenderDriver.info;
     renderer->driverdata = data;
     renderer->window = window;
+    PSP_UpdateVSync(data, &renderer->info, (flags & SDL_RENDERER_PRESENTVSYNC) != 0);
 
     return 0;
 }
