@@ -1914,7 +1914,73 @@ static int PSP_WaitForRender(SDL_Renderer *renderer)
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
                                 Uint32 format, void *pixels, int pitch)
 {
-    return SDL_Unsupported();
+    PSP_RenderData *data = renderer->driverdata;
+    const Uint8 *source;
+    Uint32 source_format;
+    int source_pitch, width, height, psm;
+    SDL_bool in_vram = SDL_TRUE;
+    size_t size;
+
+    if (waitPendingGPUList(data) < 0) {
+        return -1;
+    }
+
+    /* Read the logical target, even if its binding has not yet been
+     * emitted or the GU draw buffer was restored for presentation. */
+    if (renderer->target) {
+        PSP_Texture *texture = renderer->target->driverdata;
+        if (textureIsSwizzled(texture)) {
+            return SDL_SetError("Unexpected swizzled PSP render target");
+        }
+        source = texture->data;
+        source_pitch = texture->pitch;
+        width = renderer->target->w;
+        height = renderer->target->h;
+        psm = texture->format;
+        size = texture->size;
+        in_vram = textureInVRAM(texture);
+    } else {
+        source = data->frontbuffer;
+        width = PSP_SCREEN_WIDTH;
+        height = PSP_SCREEN_HEIGHT;
+        psm = data->drawBufferFormat;
+        source_pitch = PSP_FRAME_BUFFER_WIDTH * (psm == GU_PSM_8888 ? 4 : 2);
+        size = (size_t)source_pitch * height;
+    }
+
+    switch (psm) {
+    case GU_PSM_5650: source_format = SDL_PIXELFORMAT_BGR565; break;
+    case GU_PSM_5551: source_format = SDL_PIXELFORMAT_ABGR1555; break;
+    case GU_PSM_4444: source_format = SDL_PIXELFORMAT_ABGR4444; break;
+    case GU_PSM_8888: source_format = SDL_PIXELFORMAT_ABGR8888; break;
+    default: return SDL_Unsupported();
+    }
+
+    if (!pixels) {
+        return SDL_InvalidParamError("pixels");
+    }
+    if (rect->x < 0 || rect->y < 0 || rect->w < 0 || rect->h < 0 ||
+        rect->x > width || rect->y > height ||
+        rect->w > width - rect->x || rect->h > height - rect->y) {
+        return SDL_SetError("PSP readback rectangle outside framebuffer");
+    }
+    if (!rect->w || !rect->h) {
+        return 0;
+    }
+    if (pitch <= 0 || SDL_BYTESPERPIXEL(format) == 0 ||
+        (size_t)pitch < (size_t)rect->w * SDL_BYTESPERPIXEL(format)) {
+        return SDL_InvalidParamError("pitch");
+    }
+
+    /* GE writes bypass the CPU cache. RAM-backed targets already contain
+     * coherent data from eviction; do not invalidate CPU-owned RAM. */
+    if (in_vram) {
+        sceKernelDcacheInvalidateRange(source, size);
+    }
+    source += (size_t)rect->y * source_pitch +
+              (size_t)rect->x * SDL_BYTESPERPIXEL(source_format);
+    return SDL_ConvertPixels(rect->w, rect->h, source_format, source,
+                             source_pitch, format, pixels, pitch);
 }
 
 static int PSP_RenderPresent(SDL_Renderer *renderer)
