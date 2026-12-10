@@ -29,10 +29,6 @@
 #include "software/SDL_render_sw_c.h"
 #include "../video/SDL_pixels_c.h"
 
-#if SDL_VIDEO_RENDER_PSP
-#include "psp/SDL_render_psp.h"
-#endif
-
 #if defined(__loongarch__)
 #if SDL_VIDEO_OPENGL
 #include "SDL_opengl.h"
@@ -280,6 +276,13 @@ static int FlushRenderCommands(SDL_Renderer *renderer)
     return retval;
 }
 
+/* Only renderers with deferred completion require the stricter error
+   boundary here. Preserve existing behaviour for other backends. */
+static SDL_bool FlushRenderCommandsFailed(SDL_Renderer *renderer)
+{
+    return FlushRenderCommands(renderer) < 0 && renderer->WaitForRender;
+}
+
 static int FlushRenderCommandsIfTextureNeeded(SDL_Texture *texture)
 {
     SDL_Renderer *renderer = texture->renderer;
@@ -297,15 +300,11 @@ static SDL_INLINE int FlushRenderCommandsIfNotBatching(SDL_Renderer *renderer)
 
 int SDL_RenderFlush(SDL_Renderer *renderer)
 {
-#if SDL_VIDEO_RENDER_PSP
     const int rc = FlushRenderCommands(renderer);
-    if (rc < 0) {
+    if (rc < 0 || !renderer->WaitForRender) {
         return rc;
     }
-    return SDL_PSP_WaitForRender(renderer);
-#else
-    return FlushRenderCommands(renderer);
-#endif
+    return renderer->WaitForRender(renderer);
 }
 
 void *SDL_AllocateRenderVertices(SDL_Renderer *renderer, const size_t numbytes, const size_t alignment, size_t *offset)
@@ -2306,19 +2305,19 @@ int SDL_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         return 0;
     }
 
-#if SDL_VIDEO_RENDER_PSP
     {
         int rc;
-        SDL_PSP_PrepareTargetFlush(renderer, texture, SDL_TRUE);
+        if (renderer->PrepareTargetFlush) {
+            renderer->PrepareTargetFlush(renderer, texture, SDL_TRUE);
+        }
         rc = FlushRenderCommands(renderer);
-        SDL_PSP_PrepareTargetFlush(renderer, texture, SDL_FALSE);
-        if (rc < 0) {
-            return rc;
+        if (renderer->PrepareTargetFlush) {
+            renderer->PrepareTargetFlush(renderer, texture, SDL_FALSE);
+            if (rc < 0) {
+                return rc;
+            }
         }
     }
-#else
-    FlushRenderCommands(renderer); /* time to send everything to the GPU! */
-#endif
 
     SDL_LockMutex(renderer->target_mutex);
 
@@ -4294,7 +4293,7 @@ int SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
         return SDL_Unsupported();
     }
 
-    if (FlushRenderCommands(renderer) < 0) {
+    if (FlushRenderCommandsFailed(renderer)) {
         return -1;
     }
 
@@ -4360,7 +4359,7 @@ void SDL_RenderPresent(SDL_Renderer *renderer)
 
     CHECK_RENDERER_MAGIC(renderer, );
 
-    if (FlushRenderCommands(renderer) < 0) {
+    if (FlushRenderCommandsFailed(renderer)) {
         presented = SDL_FALSE;
     } else
 

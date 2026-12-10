@@ -1898,23 +1898,17 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
     return rc;
 }
 
-/* Internal renderer hooks: only the target-switch flush may defer its wait.
- * Match the backend callback, not a user-visible renderer name. */
-void SDL_PSP_PrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
+/* Only the target-switch flush may defer completion. */
+static void PSP_PrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
 {
-    if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
-        PSP_RenderData *data = renderer->driverdata;
-        data->defer_target_flush = PSP_ASYNC_TARGET_TRANSITIONS && prepare && renderer->batching &&
-                                   (!texture || textureInVRAM(texture->driverdata));
-    }
+    PSP_RenderData *data = renderer->driverdata;
+    data->defer_target_flush = PSP_ASYNC_TARGET_TRANSITIONS && prepare && renderer->batching &&
+                               (!texture || textureInVRAM(texture->driverdata));
 }
 
-int SDL_PSP_WaitForRender(SDL_Renderer *renderer)
+static int PSP_WaitForRender(SDL_Renderer *renderer)
 {
-    if (renderer->RunCommandQueue == PSP_RunCommandQueue) {
-        return waitPendingGPUList(renderer->driverdata);
-    }
-    return 0;
+    return waitPendingGPUList(renderer->driverdata);
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
@@ -2160,6 +2154,8 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     renderer->QueueFillRects = PSP_QueueFillRects;
     renderer->QueueCopy = PSP_QueueCopy;
     renderer->RunCommandQueue = PSP_RunCommandQueue;
+    renderer->PrepareTargetFlush = PSP_PrepareTargetFlush;
+    renderer->WaitForRender = PSP_WaitForRender;
     renderer->RenderReadPixels = PSP_RenderReadPixels;
     renderer->RenderPresent = PSP_RenderPresent;
     renderer->DestroyTexture = PSP_DestroyTexture;

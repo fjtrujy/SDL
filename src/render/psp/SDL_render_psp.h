@@ -35,8 +35,3 @@ enum SDL_PSP_RenderProps
 };
 
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void** out);
-
-/* Only the internal render-target flush may defer GE completion.
- * Both helpers are no-ops for other renderer backends. */
-void SDL_PSP_PrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare);
-int SDL_PSP_WaitForRender(SDL_Renderer *renderer);

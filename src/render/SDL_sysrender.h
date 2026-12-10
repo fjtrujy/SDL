@@ -285,6 +285,12 @@ struct SDL_Renderer
     SDL_bool destroyed;   /* already destroyed by SDL_DestroyWindow; just free this struct in SDL_DestroyRenderer. */
 
     void *driverdata;
+
+    /* Optional hooks for renderers which defer command completion during
+       target transitions. The prepare hook brackets the target flush;
+       the wait hook completes pending work even when the queue is empty. */
+    void (*PrepareTargetFlush)(SDL_Renderer *renderer, SDL_Texture *target, SDL_bool prepare);
+    int (*WaitForRender)(SDL_Renderer *renderer);
 };
 
 /* Define the SDL render driver structure */
