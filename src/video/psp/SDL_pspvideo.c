@@ -43,6 +43,7 @@
 #include <psputility.h>
 #include <pspgu.h>
 #include <pspdisplay.h>
+#include <pspkernel.h>
 #include <vram.h>
 #include "../../render/psp/SDL_render_psp.h"
 
@@ -141,8 +142,15 @@ int PSP_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects
     /* The displayed buffer becomes the writable buffer after swap.
      * Resolve it before presenting so failure never leaves a stale
      * surface pointer after a successful swap. */
-    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_BACKBUFFER, &next_pixels) < 0 ||
-        data->renderer->RenderPresent(data->renderer) < 0) {
+    if (SDL_PSP_RenderGetProp(data->renderer, SDL_PSP_RENDERPROPS_BACKBUFFER, &next_pixels) < 0) {
+        return -1;
+    }
+
+    /* The window surface aliases cached VRAM. Publish CPU writes
+       before the display controller starts reading the buffer. */
+    sceKernelDcacheWritebackRange(window->surface->pixels,
+                                 (size_t)window->surface->pitch * window->surface->h);
+    if (data->renderer->RenderPresent(data->renderer) < 0) {
         return -1;
     }
     window->surface->pixels = next_pixels;
