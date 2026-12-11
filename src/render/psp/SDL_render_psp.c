@@ -1089,6 +1089,23 @@ static int PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, co
     return 0;
 }
 
+/* Submit completed, minified screen sprites early to overlap GE work with
+ * CPU queue generation. Preserve batching for render-target passes and
+ * native-size copies, where incremental submission can be slower. SDL
+ * recycles the queue; the backend retains vertices until the GE fence. */
+#define PSP_SPRITE_SUBMIT_BYTES 2048u
+
+static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
+                              const SDL_Rect *src, const SDL_FRect *dst)
+{
+    if (renderer->batching && renderer->vertex_data_used >= PSP_SPRITE_SUBMIT_BYTES &&
+        (!renderer->target && texture->access != SDL_TEXTUREACCESS_TARGET &&
+         ((float)src->w > dst->w || (float)src->h > dst->h))) {
+        return SDL_RenderFlush(renderer);
+    }
+    return 0;
+}
+
 static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                          const SDL_Rect *srcrect, const SDL_FRect *dstrect)
 {
@@ -1109,7 +1126,7 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
         }
         fillSpriteVertices(verts, 1, sliceWidth, srcrect, dstrect);
         cmd->data.draw.count = 2;
-        return 0;
+        return submitReadySprites(renderer, texture, srcrect, dstrect);
     }
     slices = SDL_ceilf(dstrect->w / sliceWidth);
     if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
@@ -1123,7 +1140,7 @@ static int PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Tex
     fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
     cmd->data.draw.count = verticesCount;
 
-    return 0;
+    return submitReadySprites(renderer, texture, srcrect, dstrect);
 }
 
 static inline int PSP_RenderSetViewPort(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
