@@ -276,13 +276,6 @@ static int FlushRenderCommands(SDL_Renderer *renderer)
     return retval;
 }
 
-/* Only renderers with deferred completion require the stricter error
-   boundary here. Preserve existing behaviour for other backends. */
-static SDL_bool FlushRenderCommandsFailed(SDL_Renderer *renderer)
-{
-    return FlushRenderCommands(renderer) < 0 && renderer->WaitForRender;
-}
-
 static int FlushRenderCommandsIfTextureNeeded(SDL_Texture *texture)
 {
     SDL_Renderer *renderer = texture->renderer;
@@ -300,11 +293,7 @@ static SDL_INLINE int FlushRenderCommandsIfNotBatching(SDL_Renderer *renderer)
 
 int SDL_RenderFlush(SDL_Renderer *renderer)
 {
-    const int rc = FlushRenderCommands(renderer);
-    if (rc < 0 || !renderer->WaitForRender) {
-        return rc;
-    }
-    return renderer->WaitForRender(renderer);
+    return FlushRenderCommands(renderer);
 }
 
 void *SDL_AllocateRenderVertices(SDL_Renderer *renderer, const size_t numbytes, const size_t alignment, size_t *offset)
@@ -2305,19 +2294,7 @@ int SDL_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         return 0;
     }
 
-    {
-        int rc;
-        if (renderer->PrepareTargetFlush) {
-            renderer->PrepareTargetFlush(renderer, texture, SDL_TRUE);
-        }
-        rc = FlushRenderCommands(renderer);
-        if (renderer->PrepareTargetFlush) {
-            renderer->PrepareTargetFlush(renderer, texture, SDL_FALSE);
-            if (rc < 0) {
-                return rc;
-            }
-        }
-    }
+    FlushRenderCommands(renderer); /* time to send everything to the GPU! */
 
     SDL_LockMutex(renderer->target_mutex);
 
@@ -4293,9 +4270,7 @@ int SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
         return SDL_Unsupported();
     }
 
-    if (FlushRenderCommandsFailed(renderer)) {
-        return -1;
-    }
+    FlushRenderCommands(renderer); /* we need to render before we read the results. */
 
     if (!format) {
         if (!renderer->target) {
@@ -4359,9 +4334,7 @@ void SDL_RenderPresent(SDL_Renderer *renderer)
 
     CHECK_RENDERER_MAGIC(renderer, );
 
-    if (FlushRenderCommandsFailed(renderer)) {
-        presented = SDL_FALSE;
-    } else
+    FlushRenderCommands(renderer); /* time to send everything to the GPU! */
 
 #if DONT_DRAW_WHILE_HIDDEN
     /* Don't present while we're hidden */

@@ -37,13 +37,6 @@
 #define PSP_GPU_LIST_SIZE_BYTES (128 * 1024)
 #endif
 
-/* Allow a conservative synchronous build without changing SDL's API. */
-#ifndef PSP_ASYNC_TARGET_TRANSITIONS
-#define PSP_ASYNC_TARGET_TRANSITIONS 1
-#endif
-
-#define PSP_MAX_RETAINED_VERTEX_BYTES (256u * 1024u)
-
 /* Leave room for FINISH and END. Reserve 64 GE words conservatively
  * for each draw, including texture, blend and scissor state. Clears also
  * reserve their in-list vertex storage.
@@ -54,6 +47,7 @@
 #define GPU_DRAW_BUDGET_BYTES (64 * sizeof(uint32_t))
 SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PSP_GPU_LIST_SIZE_BYTES % 16 == 0);
 #define MAX_VERTICES 65535
+#define PSP_MAX_RETAINED_VERTEX_BYTES (256u * 1024u)
 
 typedef struct
 {
@@ -112,7 +106,7 @@ typedef struct
     unsigned int last_vblank;
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
-    SDL_bool defer_target_flush;
+    SDL_bool queue_failed;
     PSP_ListState list_state;
     void *retained_vertices;
     size_t retained_allocation;
@@ -211,6 +205,22 @@ static int waitPendingGPUList(PSP_RenderData *data)
 }
 
 
+/* SDL2 ignores a failed command flush before target changes, readback
+ * and presentation. Reject the dependent operation rather than expose
+ * incomplete output or swap a partially rendered frame. Retire any
+ * failed submission before allowing a subsequent operation to retry. */
+static int checkQueueCompletion(PSP_RenderData *data)
+{
+    if (waitPendingGPUList(data) < 0) {
+        return -1;
+    }
+    if (data->queue_failed) {
+        data->queue_failed = SDL_FALSE;
+        return SDL_SetError("Previous PSP render queue failed");
+    }
+    return 0;
+}
+
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void **out)
 {
     PSP_RenderData *rd;
@@ -218,7 +228,7 @@ int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void 
         return SDL_InvalidParamError("PSP framebuffer query");
     }
     rd = r->driverdata;
-    if (waitPendingGPUList(rd) < 0) {
+    if (checkQueueCompletion(rd) < 0) {
         return -1;
     }
     switch (which) {
@@ -738,7 +748,7 @@ static int PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
 {
     PSP_Texture *psp_tex = (PSP_Texture *)texture->driverdata;
 
-    if (waitPendingGPUList(renderer->driverdata) < 0) {
+    if (checkQueueCompletion(renderer->driverdata) < 0) {
         return -1;
     }
 
@@ -842,10 +852,13 @@ static int PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
     PSP_RenderData *data = renderer->driverdata;
     SDL_Texture *previous = data->bound_target;
 
-    /* Resident targets require only a logical state change. Migration
-     * may copy or evict storage referenced by the previous list. */
-    if (texture && !textureInVRAM(texture->driverdata)) {
-        if (waitPendingGPUList(data) < 0) {
+    /* A resident target change only updates logical state. The previous
+     * list owns its storage until the next fence. Migration and recovery
+     * from a failed queue, however, require completed GPU work. */
+    if (data->queue_failed || data->list_state == PSP_LIST_POISONED ||
+        data->list_state == PSP_LIST_RECORDING ||
+        (texture && !textureInVRAM(texture->driverdata))) {
+        if (checkQueueCompletion(data) < 0) {
             renderer->target = previous;
             return -1;
         }
@@ -1998,7 +2011,12 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         }
         disableTexture(data);
     }
-    if (data->defer_target_flush && renderer->vertex_data_allocation <= PSP_MAX_RETAINED_VERTEX_BYTES) {
+    /* SDL_RenderFlush submits queued work to the underlying API; it
+     * does not promise that the GPU has completed it. Finish the GU
+     * recording context before returning, retain the vertices until
+     * retirement, and wait at backend access/presentation boundaries.
+     * Keep screen queues, immediate mode and large allocations synchronous. */
+    if (data->bound_target && renderer->batching && renderer->vertex_data_allocation <= PSP_MAX_RETAINED_VERTEX_BYTES) {
         return finishGPUList(data);
     }
     return finishAndSyncGPUList(data);
@@ -2012,6 +2030,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
     PSP_RenderData *data = renderer->driverdata;
     int rc;
     if (waitPendingGPUList(data) < 0) {
+        data->queue_failed = SDL_TRUE;
         return -1;
     }
     rc = runCommandQueue(renderer, cmd, vertices, vertsize);
@@ -2029,6 +2048,7 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         renderer->vertex_data = spare;
         renderer->vertex_data_allocation = spare_allocation;
     }
+    data->queue_failed = rc < 0;
     if (rc < 0) {
         /* Next queue re-emits target/viewport/clip state. Core queues
          * material state again after discarding a failed queue. */
@@ -2036,19 +2056,6 @@ static int PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, v
         data->drawstate.dirty = SDL_TRUE;
     }
     return rc;
-}
-
-/* Only the target-switch flush may defer completion. */
-static void PSP_PrepareTargetFlush(SDL_Renderer *renderer, SDL_Texture *texture, SDL_bool prepare)
-{
-    PSP_RenderData *data = renderer->driverdata;
-    data->defer_target_flush = PSP_ASYNC_TARGET_TRANSITIONS && prepare && renderer->batching &&
-                               (!texture || textureInVRAM(texture->driverdata));
-}
-
-static int PSP_WaitForRender(SDL_Renderer *renderer)
-{
-    return waitPendingGPUList(renderer->driverdata);
 }
 
 static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
@@ -2061,7 +2068,7 @@ static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
     SDL_bool in_vram = SDL_TRUE;
     size_t size;
 
-    if (waitPendingGPUList(data) < 0) {
+    if (checkQueueCompletion(data) < 0) {
         return -1;
     }
 
@@ -2127,7 +2134,7 @@ static int PSP_RenderPresent(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;
 
-    if (waitPendingGPUList(data) < 0) {
+    if (checkQueueCompletion(data) < 0) {
         return -1;
     }
 
@@ -2361,8 +2368,6 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     renderer->QueueFillRects = PSP_QueueFillRects;
     renderer->QueueCopy = PSP_QueueCopy;
     renderer->RunCommandQueue = PSP_RunCommandQueue;
-    renderer->PrepareTargetFlush = PSP_PrepareTargetFlush;
-    renderer->WaitForRender = PSP_WaitForRender;
     renderer->RenderReadPixels = PSP_RenderReadPixels;
     renderer->RenderPresent = PSP_RenderPresent;
     renderer->DestroyTexture = PSP_DestroyTexture;
