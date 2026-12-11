@@ -164,7 +164,9 @@ typedef struct
 {
     float u, v;
     float x, y, z;
-} __attribute__((packed)) VertTV;
+} __attribute__((packed, aligned(4))) VertTV;
+
+SDL_COMPILE_TIME_ASSERT(psp_sprite_vertex_size, sizeof(VertTV) == 5 * sizeof(float));
 
 /* SDL_DestroyTexture is void and the SDL core frees the texture object
  * even if its GE fence fails. Keep the independent backend allocation
@@ -909,6 +911,15 @@ SDL_FORCE_INLINE void *allocateVertices(SDL_Renderer *renderer, size_t count, si
     if (renderer->vertex_data_used > limit - bytes) {
         SDL_OutOfMemory();
         return NULL;
+    }
+    /* Match the core allocator when the arena has room; let SDL handle growth. */
+    if (renderer->vertex_data_allocation >= renderer->vertex_data_used + bytes + 4) {
+        const size_t aligned = (renderer->vertex_data_used + 3) & ~(size_t)3;
+        if (offset) {
+            *offset = aligned;
+        }
+        renderer->vertex_data_used = aligned + bytes;
+        return (Uint8 *)renderer->vertex_data + aligned;
     }
     return SDL_AllocateRenderVertices(renderer, bytes, 4, offset);
 }
