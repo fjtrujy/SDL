@@ -1453,7 +1453,7 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
  * Re-establish the image on the first sample of every SDL queue: texture
  * storage and contents may change between queues. */
 static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
-                        const PSP_Texture *texture)
+                        const PSP_Texture *texture, SDL_bool targetTexture)
 {
     const int swizzled = textureIsSwizzled(texture);
     const Uint32 pitch = swizzled ? texture->swizzledWidth : texture->width;
@@ -1473,9 +1473,10 @@ static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
         state->width = texture->textureWidth;
         state->height = texture->textureHeight;
         state->pitch = pitch;
-    } else if (!mode_changed) {
-        /* Both TexMode and TexImage implicitly flush. Preserve at least
-         * one invalidation per textured batch, even for an unchanged bind. */
+    } else if (!mode_changed && targetTexture) {
+        /* A non-target image cannot be written by a draw in this queue.
+         * CPU mutations flush queued references, and a new queue starts
+         * with an invalid cache. Retain the conservative target flush. */
         sceGuTexFlush();
     }
     if (!state->valid || state->filter != texture->filter) {
@@ -1970,7 +1971,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                     count = expanded_count;
                     finalcmd = expanded_last;
                     prepareTextureForUpload(renderer, texture);
-                    bindTexture(data, &texture_state, psp_tex);
+                    bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET);
                     setShadeModel(data, GU_FLAT);
                     setBlendMode(data, thisblend);
                     if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, colored, sizeof(*colored), psp_tex) < 0) {
@@ -1991,7 +1992,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             PSP_OffsetVertTV(&data->drawstate, verts, count);
             prepareTextureForUpload(renderer, texture);
 
-            bindTexture(data, &texture_state, psp_tex);
+            bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET);
 
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
@@ -2049,7 +2050,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 PSP_OffsetVertTCV(&data->drawstate, (VertTCV *)verts, count);
                 prepareTextureForUpload(renderer, texture);
 
-                bindTexture(data, &texture_state, psp_tex);
+                bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET);
             } else {
                 disableTexture(data);
                 PSP_OffsetVertCV(&data->drawstate, (VertCV *)verts, count);
