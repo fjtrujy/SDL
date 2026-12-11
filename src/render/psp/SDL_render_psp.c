@@ -101,9 +101,8 @@ typedef struct
     Uint64 texture_clock;
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
-    uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
+    SDL_bool vsync;
     Uint8 draw_alpha;
-    unsigned int last_vblank;
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
     SDL_bool queue_failed;
@@ -2155,14 +2154,7 @@ static int PSP_RenderPresent(SDL_Renderer *renderer)
         }
     }
 
-    if (data->vsync == 2) {
-        unsigned int vblank = sceDisplayGetVcount();
-        if (vblank == data->last_vblank) {
-            sceDisplayWaitVblankStart();
-            vblank = sceDisplayGetVcount();
-        }
-        data->last_vblank = vblank;
-    } else if (data->vsync == 1) {
+    if (data->vsync) {
         sceDisplayWaitVblankStart();
     }
 
@@ -2234,15 +2226,7 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
 
 static void PSP_UpdateVSync(PSP_RenderData *data, SDL_RendererInfo *info, int vsync)
 {
-    SDL_bool dynamicVsync = SDL_GetHintBoolean(SDL_HINT_PSP_DYNAMIC_VSYNC, SDL_FALSE);
-    uint8_t mode = vsync ? (dynamicVsync ? 2 : 1) : 0;
-
-    /* Count VBlanks since the last presentation, without owning an
-     * interrupt handler or sharing state with interrupt context. */
-    if (mode == 2 && data->vsync != 2) {
-        data->last_vblank = sceDisplayGetVcount();
-    }
-    data->vsync = mode;
+    data->vsync = vsync ? SDL_TRUE : SDL_FALSE;
     if (vsync) {
         info->flags |= SDL_RENDERER_PRESENTVSYNC;
     } else {
