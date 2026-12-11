@@ -1714,8 +1714,8 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 const SDL_RenderCommandType nextcmdtype = nextcmd->command;
                 const size_t nextcount = nextcmd->data.draw.count;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
-                if (nextcmdtype != SDL_RENDERCMD_DRAW_POINTS || 
-                    (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
+                if (nextcmdtype != SDL_RENDERCMD_DRAW_POINTS ||
+                    (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
                     (count + nextcount) > MAX_VERTICES ||
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
@@ -1756,10 +1756,10 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 const size_t nextcount = nextcmd->data.draw.count;
                 const uint8_t nextgu_primitive = nextcount > 2 ? GU_LINE_STRIP : GU_LINES;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
-                if (nextcmdtype != SDL_RENDERCMD_DRAW_LINES || 
+                if (nextcmdtype != SDL_RENDERCMD_DRAW_LINES ||
                     gu_primitive != GU_LINES ||
                     gu_primitive != nextgu_primitive ||
-                    (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
+                    (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
                     (count + nextcount) > MAX_VERTICES ||
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
@@ -1859,15 +1859,15 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 const SDL_RenderCommandType nextcmdtype = nextcmd->command;
                 const size_t nextcount = nextcmd->data.draw.count;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
-                
-                if (nextcmdtype != SDL_RENDERCMD_COPY || 
+
+                if (nextcmdtype != SDL_RENDERCMD_COPY ||
                     texture != nexttexture ||
-                    (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
+                    (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
                     (count + nextcount) > MAX_VERTICES ||
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
                 }
-                
+
                 expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * structSize);
                 count += nextcount;
                 finalcmd = nextcmd;
@@ -1913,7 +1913,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             prepareTextureForUpload(renderer, texture);
 
             bindTexture(data, &texture_state, psp_tex);
-            
+
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
             if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts), psp_tex) < 0) {
@@ -1921,7 +1921,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             }
 
             cmd = finalcmd;
-            
+
             break;
         }
         case SDL_RENDERCMD_COPY_EX: /* unused */
@@ -1935,8 +1935,8 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             void *verts = (void *)(vertices + cmd->data.draw.first);
             size_t count = cmd->data.draw.count;
             const size_t structSize = cmd->data.draw.texture != NULL ? sizeof(VertTCV) : sizeof(VertCV);
-            int vtype = texture != NULL ? 
-                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D : 
+            int vtype = texture != NULL ?
+                GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D :
                 GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D;
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * structSize);
 
@@ -1945,15 +1945,15 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 const SDL_RenderCommandType nextcmdtype = nextcmd->command;
                 const size_t nextcount = nextcmd->data.draw.count;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
-                
-                if (nextcmdtype != SDL_RENDERCMD_GEOMETRY || 
+
+                if (nextcmdtype != SDL_RENDERCMD_GEOMETRY ||
                     texture != nexttexture ||
-                    (vertices + nextcmd->data.draw.first) != expectedNextVerts || 
+                    (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
                     (count + nextcount) > MAX_VERTICES ||
                     nextblend != thisblend) {
                     break; /* can't go any further on this draw call */
                 }
-                
+
                 expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcount * structSize);
                 count += nextcount;
                 finalcmd = nextcmd;
@@ -1975,7 +1975,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 disableTexture(data);
                 PSP_OffsetVertCV(&data->drawstate, (VertCV *)verts, count);
             }
-            
+
             setShadeModel(data, GU_SMOOTH);
             setBlendMode(data, thisblend);
             if (drawVertices(data, GU_TRIANGLES, vtype, count, verts, structSize, texture ? (PSP_Texture *)texture->driverdata : NULL) < 0) {
@@ -2379,7 +2379,7 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
 SDL_RenderDriver PSP_RenderDriver = {
     .CreateRenderer = PSP_CreateRenderer,
     .info = {
-        .name = "PSP_GU",
+        .name = "PSP",
         .flags = SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE,
         .num_texture_formats = 4,
         .texture_formats = {
