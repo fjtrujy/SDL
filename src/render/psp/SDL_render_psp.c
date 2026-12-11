@@ -108,6 +108,7 @@ typedef struct
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     uint8_t vsync;                   /* 0 (Disabled), 1 (Enabled), 2 (Dynamic) */
+    Uint8 draw_alpha;
     unsigned int last_vblank;
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
     size_t modulation_used;
@@ -637,9 +638,8 @@ static inline void setBlendMode(PSP_RenderData *data, SDL_BlendMode blendMode)
         return;
     }
 
-    /* The GE blends RGB only. Framebuffer alpha is stencil storage;
-     * an additional RGB blend pass cannot update it. Keep stencil
-     * disabled and preserve destination alpha on ordinary draws. */
+    /* The GE blend unit updates RGB, not stencil-backed alpha.
+     * Handle one-bit render-target alpha separately at submission. */
     switch (blendMode) {
     case SDL_BLENDMODE_NONE:
         sceGuDisable(GU_BLEND);
@@ -1151,6 +1151,7 @@ static inline int PSP_RenderSetDrawColor(SDL_Renderer *renderer, SDL_RenderComma
     colorG = cmd->data.color.g;
     colorB = cmd->data.color.b;
     colorA = cmd->data.color.a;
+    ((PSP_RenderData *)renderer->driverdata)->draw_alpha = colorA;
     sceGuColor(GU_RGBA(colorR, colorG, colorB, colorA));
 
     return 0;
@@ -1192,12 +1193,145 @@ static inline int PSP_RenderClear(SDL_Renderer *renderer, SDL_RenderCommand *cmd
     return 0;
 }
 
+/* A 5551 render target has one destination alpha bit in stencil storage.
+ * Preserve it for ADD/MOD/MUL. NONE overwrites it; BLEND accumulates it.
+ * A uniform source alpha classification needs no extra RGB pass.
+ * Varying alpha is written separately, using the alpha test and a RGB mask.
+ */
+static int classifySourceAlpha(const PSP_RenderData *data, const PSP_Texture *texture, int vtype,
+                               size_t count, const Uint8 *verts, size_t stride)
+{
+    size_t i;
+    int alpha;
+    if (texture && texture->format != GU_PSM_5650) {
+        return -1;
+    }
+    if ((vtype & GU_COLOR_BITS) != GU_COLOR_8888) {
+        return data->draw_alpha >= 128;
+    }
+    alpha = (verts[(texture ? 8 : 0) + 3] >= 128);
+    for (i = 1; i < count; ++i) {
+        if ((verts[i * stride + (texture ? 8 : 0) + 3] >= 128) != alpha) {
+            return -1;
+        }
+    }
+    return alpha;
+}
+
+static void setAlphaStencil(int alpha)
+{
+    sceGuStencilFunc(GU_ALWAYS, alpha ? 0xff : 0, 0xff);
+    sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+    sceGuEnable(GU_STENCIL_TEST);
+}
+
+/* Nearest 5551 samples are either fully opaque or fully transparent.
+ * With fully opaque vertex/material alpha, zero-alpha BLEND fragments
+ * need no RGB write, and the rest set the destination stencil bit.
+ */
+static SDL_bool isOpaqueModulation(const PSP_RenderData *data, int vtype,
+                                   size_t count, const Uint8 *verts, size_t stride)
+{
+    size_t i;
+    if ((vtype & GU_COLOR_BITS) != GU_COLOR_8888) {
+        return data->draw_alpha == 255;
+    }
+    for (i = 0; i < count; ++i) {
+        if (verts[i * stride + 11] != 255) {
+            return SDL_FALSE;
+        }
+    }
+    return SDL_TRUE;
+}
+
+static __attribute__((noinline)) int drawAlpha5551(PSP_RenderData *data, const PSP_Texture *texture, int primitive, int vtype,
+                         size_t count, const Uint8 *verts, size_t stride)
+{
+    const SDL_BlendMode mode = data->blendInfo.mode;
+    const int alpha = classifySourceAlpha(data, texture, vtype, count, verts, stride);
+    /* Reserve the entire sequence before changing state. */
+    if (reserveGPUListSpace(data, GPU_DRAW_BUDGET_BYTES) < 0) {
+        return -1;
+    }
+    if (mode == SDL_BLENDMODE_BLEND && texture &&
+        texture->format == GU_PSM_5551 && texture->filter == GU_NEAREST &&
+        isOpaqueModulation(data, vtype, count, verts, stride)) {
+        setAlphaStencil(1);
+        sceGuAlphaFunc(GU_GEQUAL, 128, 0xff);
+        sceGuEnable(GU_ALPHA_TEST);
+        sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+        sceGuDisable(GU_ALPHA_TEST);
+        sceGuDisable(GU_STENCIL_TEST);
+        return 0;
+    }
+    if (alpha >= 0) {
+        if (mode == SDL_BLENDMODE_NONE || alpha) {
+            setAlphaStencil(alpha);
+        }
+        sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+        sceGuDisable(GU_STENCIL_TEST);
+    } else {
+        /* RGB is never alpha-tested for NONE: transparent source pixels
+         * still replace destination RGB. Initialize covered alpha to zero.
+         */
+        if (mode == SDL_BLENDMODE_NONE) {
+            setAlphaStencil(0);
+        }
+        sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+        sceGuPixelMask(GU_RGBA(255,255,255,0));
+        setAlphaStencil(1);
+        sceGuAlphaFunc(GU_GEQUAL, 128, 0xff);
+        sceGuEnable(GU_ALPHA_TEST);
+        sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+        sceGuDisable(GU_ALPHA_TEST);
+        sceGuDisable(GU_STENCIL_TEST);
+        sceGuPixelMask(0);
+    }
+    return 0;
+}
+
+static int drawAlphaBatch(PSP_RenderData *data, const PSP_Texture *texture, int primitive, int vtype,
+                          size_t count, const Uint8 *verts, size_t stride)
+{
+    /* BLEND alpha is monotonic. For NONE, overlapping primitives must
+     * replace alpha in submission order, including transparent writes.
+     */
+    if (data->blendInfo.mode == SDL_BLENDMODE_NONE &&
+        classifySourceAlpha(data, texture, vtype, count, verts, stride) < 0) {
+        const size_t step = (primitive == GU_TRIANGLES) ? 3 :
+                            ((primitive == GU_SPRITES || primitive == GU_LINES) ? 2 : 1);
+        size_t i;
+        SDL_assert(primitive != GU_LINE_STRIP);
+        for (i = 0; i < count; i += step) {
+            if (drawAlpha5551(data, texture, primitive, vtype, step, verts + i * stride, stride) < 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    return drawAlpha5551(data, texture, primitive, vtype, count, verts, stride);
+}
+
+static __attribute__((noinline)) int drawVertices5551(PSP_RenderData *data, const PSP_Texture *texture, int primitive, int vtype,
+                            size_t count, const Uint8 *verts, size_t stride,
+                            size_t limit, size_t overlap)
+{
+    while (count > limit) {
+        if (drawAlphaBatch(data, texture, primitive, vtype, limit, verts, stride) < 0) {
+            return -1;
+        }
+        verts += (limit - overlap) * stride;
+        count -= limit - overlap;
+    }
+    return count ? drawAlphaBatch(data, texture, primitive, vtype, count, verts, stride) : 0;
+}
+
 /* PRIM encodes the vertex count in 16 bits. Split independent
  * primitives only at complete primitive boundaries; a line strip needs
  * its last vertex repeated at the start of the next chunk. The caller
  * has already reserved space for the first draw and its state changes. */
 static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
-                        size_t count, const void *vertices, size_t stride)
+                        size_t count, const void *vertices, size_t stride, const PSP_Texture *texture)
 {
     const Uint8 *verts = vertices;
     size_t limit = MAX_VERTICES;
@@ -1218,6 +1352,11 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
         break;
     }
 
+    if (data->bound_target &&
+        ((PSP_Texture *)data->bound_target->driverdata)->format == GU_PSM_5551 &&
+        (data->blendInfo.mode == SDL_BLENDMODE_NONE || data->blendInfo.mode == SDL_BLENDMODE_BLEND)) {
+        return drawVertices5551(data, texture, primitive, vtype, count, verts, stride, limit, overlap);
+    }
     while (count > limit) {
         sceGuDrawArray(primitive, vtype, (int)limit, NULL, verts);
         verts += (limit - overlap) * stride;
@@ -1595,7 +1734,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
             disableTexture(data);
-            if (drawVertices(data, GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+            if (drawVertices(data, GU_POINTS, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts), NULL) < 0) {
                 return -1;
             }
             cmd = finalcmd;
@@ -1639,7 +1778,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
             disableTexture(data);
-            if (drawVertices(data, gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+            if (drawVertices(data, gu_primitive, GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts), NULL) < 0) {
                 return -1;
             }
             cmd = finalcmd;
@@ -1685,7 +1824,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 setShadeModel(data, GU_FLAT);
                 setBlendMode(data, thisblend);
                 disableTexture(data);
-                if (drawVertices(data, GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+                if (drawVertices(data, GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts), NULL) < 0) {
                     return -1;
                 }
             }
@@ -1755,12 +1894,13 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                     bindTexture(data, &texture_state, psp_tex);
                     setShadeModel(data, GU_FLAT);
                     setBlendMode(data, thisblend);
-                    if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, colored, sizeof(*colored)) < 0) {
+                    if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, colored, sizeof(*colored), psp_tex) < 0) {
                         return -1;
                     }
                     if (reserveGPUListSpace(data, 4 * sizeof(uint32_t)) < 0) {
                         return -1;
                     }
+                    data->draw_alpha = finalcmd->data.draw.a;
                     sceGuColor(GU_RGBA(finalcmd->data.draw.r, finalcmd->data.draw.g, finalcmd->data.draw.b, finalcmd->data.draw.a));
                     cmd = finalcmd;
                     break;
@@ -1776,7 +1916,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             
             setShadeModel(data, GU_FLAT);
             setBlendMode(data, thisblend);
-            if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts)) < 0) {
+            if (drawVertices(data, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, count, verts, sizeof(*verts), psp_tex) < 0) {
                 return -1;
             }
 
@@ -1838,7 +1978,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             
             setShadeModel(data, GU_SMOOTH);
             setBlendMode(data, thisblend);
-            if (drawVertices(data, GU_TRIANGLES, vtype, count, verts, structSize) < 0) {
+            if (drawVertices(data, GU_TRIANGLES, vtype, count, verts, structSize, texture ? (PSP_Texture *)texture->driverdata : NULL) < 0) {
                 return -1;
             }
 
@@ -2187,6 +2327,7 @@ static int PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, Uint32
     sceGuShadeModel(GU_FLAT);
     data->blendInfo.shade = GU_FLAT;
     data->blendInfo.mode = SDL_BLENDMODE_INVALID;
+    data->draw_alpha = 255;
     sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 
     if (finishAndSyncGPUList(data) < 0) {
