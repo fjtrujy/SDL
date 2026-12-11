@@ -1405,6 +1405,17 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
     const Uint8 *verts = vertices;
     size_t limit = MAX_VERTICES;
     size_t overlap = 0;
+    const SDL_bool alphaTarget = data->bound_target &&
+        ((PSP_Texture *)data->bound_target->driverdata)->format == GU_PSM_5551 &&
+        (data->blendInfo.mode == SDL_BLENDMODE_NONE || data->blendInfo.mode == SDL_BLENDMODE_BLEND);
+
+    /* Ordinary draws fit every primitive's vertex-count limit. */
+    if (!alphaTarget && count <= MAX_VERTICES - 2) {
+        if (count) {
+            sceGuDrawArray(primitive, vtype, (int)count, NULL, verts);
+        }
+        return 0;
+    }
 
     switch (primitive) {
     case GU_SPRITES:
@@ -1421,9 +1432,7 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
         break;
     }
 
-    if (data->bound_target &&
-        ((PSP_Texture *)data->bound_target->driverdata)->format == GU_PSM_5551 &&
-        (data->blendInfo.mode == SDL_BLENDMODE_NONE || data->blendInfo.mode == SDL_BLENDMODE_BLEND)) {
+    if (alphaTarget) {
         return drawVertices5551(data, texture, primitive, vtype, count, verts, stride, limit, overlap);
     }
     while (count > limit) {
