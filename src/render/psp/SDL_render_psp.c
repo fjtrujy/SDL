@@ -2207,6 +2207,77 @@ static int PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect,
                              source_pitch, format, pixels, pitch);
 }
 
+/* Utility dialogs temporarily use the same GU context outside SDL.  Drain
+ * SDL's queues first, bind the screen, and restore the context afterwards. */
+static int PSP_RenderPresent(SDL_Renderer *renderer);
+
+int SDL_PSP_UtilityDialog(SDL_Renderer *renderer, SDL_bool begin)
+{
+    PSP_RenderData *data;
+    if (!renderer || renderer->RenderPresent != PSP_RenderPresent) {
+        return SDL_SetError("Utility dialog requires the PSP renderer");
+    }
+    data = renderer->driverdata;
+    if (begin) {
+        if (SDL_RenderFlush(renderer) < 0 || checkQueueCompletion(data) < 0) {
+            return -1;
+        }
+    } else {
+        void *display = NULL;
+        int pitch, format;
+        size_t bytes = getMemorySize(PSP_FRAME_BUFFER_WIDTH, PSP_SCREEN_HEIGHT, data->drawBufferFormat);
+        if (sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE) < 0) {
+            return SDL_SetError("Couldn't synchronize PSP utility dialog");
+        }
+        sceDisplayWaitVblankStart();
+        if (sceDisplayGetFrameBuf(&display, &pitch, &format, PSP_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
+            pitch != PSP_FRAME_BUFFER_WIDTH || format != data->drawBufferFormat) {
+            return SDL_SetError("Unexpected PSP utility framebuffer format");
+        }
+        if (display == data->frontbuffer) {
+            data->frontbuffer = data->backbuffer;
+            data->backbuffer = display;
+        } else if (display != data->backbuffer) {
+            return SDL_SetError("Unexpected PSP utility framebuffer address");
+        }
+        /* The utility rendered to both buffers through the GE. */
+        sceKernelDcacheInvalidateRange(data->frontbuffer, bytes);
+        sceKernelDcacheInvalidateRange(data->backbuffer, bytes);
+    }
+    if (startGPUList(data) < 0) {
+        return -1;
+    }
+    emitRenderTarget(data, NULL);
+    sceGuDispBuffer(PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT, vrelptr(data->backbuffer), PSP_FRAME_BUFFER_WIDTH);
+    sceGuOffset(2048 - (PSP_SCREEN_WIDTH >> 1), 2048 - (PSP_SCREEN_HEIGHT >> 1));
+    sceGuViewport(2048, 2048, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    sceGuScissor(0, 0, PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_STENCIL_TEST);
+    sceGuDisable(GU_BLEND);
+    sceGuDisable(GU_CULL_FACE);
+    sceGuDisable(GU_LIGHTING);
+    sceGuDisable(GU_FOG);
+    sceGuDisable(GU_COLOR_TEST);
+    sceGuDisable(GU_COLOR_LOGIC_OP);
+    sceGuPixelMask(0);
+    sceGuShadeModel(GU_FLAT);
+    sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
+    sceGuColor(GU_RGBA(renderer->color.r, renderer->color.g, renderer->color.b, renderer->color.a));
+    data->texture_enabled = SDL_FALSE;
+    data->blendInfo.shade = GU_FLAT;
+    data->blendInfo.mode = SDL_BLENDMODE_INVALID;
+    data->draw_alpha = renderer->color.a;
+    data->drawstate.dirty = SDL_TRUE;
+    data->target_dirty = data->bound_target != NULL;
+    return finishAndSyncGPUList(data);
+}
+
 static int PSP_RenderPresent(SDL_Renderer *renderer)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->driverdata;

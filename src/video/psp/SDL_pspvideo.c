@@ -268,6 +268,33 @@ static SDL_VideoDevice *PSP_Create()
     return device;
 }
 
+/* A software window surface aliases the renderer's writable VRAM. */
+static int beginUtilityDialog(SDL_Window *window, SDL_Renderer **renderer)
+{
+    *renderer = window ? SDL_GetRenderer(window) : NULL;
+    if (*renderer) {
+        if (window->surface && SDL_GetWindowData(window, SDL_WINDOWTEXTUREDATA)) {
+            sceKernelDcacheWritebackRange(window->surface->pixels,
+                                         (size_t)window->surface->pitch * window->surface->h);
+        }
+        return SDL_PSP_UtilityDialog(*renderer, SDL_TRUE);
+    }
+    return 0;
+}
+
+static int endUtilityDialog(SDL_Window *window, SDL_Renderer *renderer)
+{
+    if (renderer) {
+        if (SDL_PSP_UtilityDialog(renderer, SDL_FALSE) < 0) {
+            return -1;
+        }
+        if (window->surface && SDL_GetWindowData(window, SDL_WINDOWTEXTUREDATA)) {
+            return SDL_PSP_RenderGetProp(renderer, SDL_PSP_RENDERPROPS_FRONTBUFFER, &window->surface->pixels);
+        }
+    }
+    return 0;
+}
+
 static void configure_dialog(pspUtilityMsgDialogParams *dialog, size_t dialog_size)
 {
 	/* clear structure and setup size */
@@ -290,16 +317,30 @@ static void configure_dialog(pspUtilityMsgDialogParams *dialog, size_t dialog_si
 
 static void *setup_temporal_gu(void *list)
 {
-    // Using GU_PSM_8888 for the framebuffer
-	int bpp = 4;
-	
-	void *doublebuffer = vramalloc(PSP_FRAME_BUFFER_SIZE * bpp * 2);
+    /* Using GU_PSM_8888 for the framebuffer. */
+    const int bpp = 4;
+    void *doublebuffer = vramalloc(PSP_FRAME_BUFFER_SIZE * bpp * 2);
     void *backbuffer = doublebuffer;
-    void *frontbuffer = ((uint8_t *)doublebuffer) + PSP_FRAME_BUFFER_SIZE * bpp;
+    void *frontbuffer;
 
-    sceGuInit();
+    if (!doublebuffer) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    frontbuffer = ((uint8_t *)doublebuffer) + PSP_FRAME_BUFFER_SIZE * bpp;
 
-    sceGuStart(GU_DIRECT,list);
+    if (sceGuInit() < 0) {
+        vfree(doublebuffer);
+        SDL_SetError("Couldn't initialize temporary PSP GU context");
+        return NULL;
+    }
+
+    if (sceGuStart(GU_DIRECT, list) < 0) {
+        sceGuTerm();
+        vfree(doublebuffer);
+        SDL_SetError("Couldn't start temporary PSP GU list");
+        return NULL;
+    }
 	sceGuDrawBuffer(GU_PSM_8888, vrelptr(frontbuffer), PSP_FRAME_BUFFER_WIDTH);
     sceGuDispBuffer(PSP_SCREEN_WIDTH, PSP_SCREEN_HEIGHT, vrelptr(backbuffer), PSP_FRAME_BUFFER_WIDTH);
 
@@ -323,22 +364,37 @@ static void *setup_temporal_gu(void *list)
 
 static void term_temporal_gu(void *guBuffer)
 {
-	sceGuTerm();
-	vfree(guBuffer);
-	sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_FALSE);
+    sceDisplayWaitVblankStart();
+    sceGuTerm();
+    vfree(guBuffer);
 }
 
 int PSP_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonid)
 {
-	unsigned char list[64] __attribute__((aligned(64)));
+	unsigned char list[2048] __attribute__((aligned(64)));
 	pspUtilityMsgDialogParams dialog;
 	int status;
 	void *guBuffer = NULL;
+    SDL_Window *window = SDL_GetFocusWindow();
+    SDL_Renderer *renderer = NULL;
+    int result = 0;
+
+    if (messageboxdata->numbuttons > 2) {
+        return SDL_SetError("messageboxdata->numbuttons valid values are 0, 1, 2");
+    }
+    if (beginUtilityDialog(window, &renderer) < 0) {
+        return -1;
+    }
+    sceKernelDcacheWritebackInvalidateRange(list, sizeof(list));
 
 	/* check if it's possible to use existing video context */
-	if (SDL_GetFocusWindow() == NULL) {
-		guBuffer = setup_temporal_gu(list);
-	}
+    if (!window) {
+        guBuffer = setup_temporal_gu(list);
+        if (!guBuffer) {
+            return -1;
+        }
+    }
 
 	/* configure dialog */
 	configure_dialog(&dialog, sizeof(dialog));
@@ -350,17 +406,16 @@ int PSP_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonid)
 	/* copy the message in, 512 bytes max */
 	SDL_snprintf(dialog.message, sizeof(dialog.message), "%s\r\n\r\n%s", messageboxdata->title, messageboxdata->message);
 
-	/* too many buttons */
-	if (messageboxdata->numbuttons > 2)
-		return SDL_SetError("messageboxdata->numbuttons valid values are 0, 1, 2");
 
 	/* we only have two options, "yes/no" or "ok" */
 	if (messageboxdata->numbuttons == 2)
 		dialog.options |= PSP_UTILITY_MSGDIALOG_OPTION_YESNO_BUTTONS | PSP_UTILITY_MSGDIALOG_OPTION_DEFAULT_NO;
 
 	/* start dialog */
-	if (sceUtilityMsgDialogInitStart(&dialog) != 0)
-		return SDL_SetError("sceUtilityMsgDialogInitStart() failed for some reason");
+	if (sceUtilityMsgDialogInitStart(&dialog) != 0) {
+        result = SDL_SetError("sceUtilityMsgDialogInitStart failed");
+        goto cleanup;
+    }
 
 	/* loop while the dialog is active */
 	status = PSP_UTILITY_DIALOG_NONE;
@@ -368,8 +423,7 @@ int PSP_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonid)
 	{
 		sceGuStart(GU_DIRECT, list);
 		sceGuClearColor(0);
-		sceGuClearDepth(0);
-		sceGuClear(GU_COLOR_BUFFER_BIT|GU_DEPTH_BUFFER_BIT);
+		sceGuClear(GU_COLOR_BUFFER_BIT);
 		sceGuFinish();
 		sceGuSync(0,0);
 
@@ -391,16 +445,24 @@ int PSP_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonid)
 
 	} while (status != PSP_UTILITY_DIALOG_NONE);
 
+cleanup:
 	/* cleanup */
 	if (guBuffer)
 	{
 		term_temporal_gu(guBuffer);
 	}
 
+    if (endUtilityDialog(window, renderer) < 0 || result < 0) {
+        return -1;
+    }
+    if (messageboxdata->numbuttons == 0) {
+        *buttonid = -1;
+        return 0;
+    }
 	/* success */
 	if (dialog.buttonPressed == PSP_UTILITY_MSGDIALOG_RESULT_YES)
 		*buttonid = messageboxdata->buttons[0].buttonid;
-	else if (dialog.buttonPressed == PSP_UTILITY_MSGDIALOG_RESULT_NO)
+	else if (dialog.buttonPressed == PSP_UTILITY_MSGDIALOG_RESULT_NO && messageboxdata->numbuttons > 1)
 		*buttonid = messageboxdata->buttons[1].buttonid;
 	else
 		*buttonid = messageboxdata->buttons[0].buttonid;
@@ -573,10 +635,18 @@ void PSP_ShowScreenKeyboard(SDL_VideoDevice *_this, SDL_Window *window)
     int done = 0;
     int input_text_length = 32; // SDL_SendKeyboardText supports up to 32 characters per event
     unsigned short outtext[input_text_length];
-    char text_string[input_text_length];
+    char text_string[input_text_length + 1];
 
     SceUtilityOskData data;
     SceUtilityOskParams params;
+    SDL_Renderer *renderer = NULL;
+
+    if (beginUtilityDialog(window, &renderer) < 0) {
+        return;
+    }
+    sceKernelDcacheWritebackInvalidateRange(list, sizeof(list));
+    SDL_zero(data);
+    SDL_zero(params);
 
     SDL_memset(outtext, 0, input_text_length * sizeof(unsigned short));
 
@@ -600,13 +670,16 @@ void PSP_ShowScreenKeyboard(SDL_VideoDevice *_this, SDL_Window *window)
     params.datacount = 1;
     params.data = &data;
 
-    sceUtilityOskInitStart(&params);
+    if (sceUtilityOskInitStart(&params) < 0) {
+        endUtilityDialog(window, renderer);
+        SDL_SetError("sceUtilityOskInitStart failed");
+        return;
+    }
 
     while(!done) {
         sceGuStart(GU_DIRECT, list);
         sceGuClearColor(0);
-        sceGuClearDepth(0);
-        sceGuClear(GU_COLOR_BUFFER_BIT|GU_DEPTH_BUFFER_BIT);
+        sceGuClear(GU_COLOR_BUFFER_BIT);
         sceGuFinish();
         sceGuSync(0,0);
 
@@ -628,10 +701,15 @@ void PSP_ShowScreenKeyboard(SDL_VideoDevice *_this, SDL_Window *window)
         sceGuSwapBuffers();
     }
 
+    if (endUtilityDialog(window, renderer) < 0 || data.result == PSP_UTILITY_OSK_RESULT_CANCELLED) {
+        return;
+    }
+
     // Convert input list to string
     for (i = 0; i < input_text_length; i++) {
         text_string[i] = outtext[i];
     }
+    text_string[input_text_length] = '\0';
     SDL_SendKeyboardText((const char *) text_string);
 }
 void PSP_HideScreenKeyboard(_THIS, SDL_Window *window)

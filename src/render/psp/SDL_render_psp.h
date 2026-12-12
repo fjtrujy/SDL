@@ -35,3 +35,6 @@ enum SDL_PSP_RenderProps
 };
 
 int SDL_PSP_RenderGetProp(SDL_Renderer *r, enum SDL_PSP_RenderProps which, void** out);
+
+/* Private handoff to firmware utility dialogs. */
+int SDL_PSP_UtilityDialog(SDL_Renderer *renderer, SDL_bool begin);
