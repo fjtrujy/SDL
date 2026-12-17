@@ -213,26 +213,36 @@ struct PSP_Texture
 typedef struct
 {
     float x, y, z;
-} __attribute__((packed)) VertV;
+} VertV;
 
 typedef struct
 {
     uint32_t col;
     float x, y, z;
-} __attribute__((packed)) VertCV;
+} VertCV;
 
 typedef struct
 {
     float u, v;
     uint32_t col;
     float x, y, z;
-} __attribute__((packed)) VertTCV;
+} VertTCV;
 
 typedef struct
 {
     float u, v;
     float x, y, z;
-} __attribute__((packed, aligned(4))) VertTV;
+} VertTV;
+
+/* Vertices are written to four-byte-aligned arenas. Keep natural alignment
+ * for word stores while asserting the exact GE vertex layouts. */
+
+SDL_COMPILE_TIME_ASSERT(psp_position_vertex_size, sizeof(VertV) == 12);
+SDL_COMPILE_TIME_ASSERT(psp_color_vertex_size, sizeof(VertCV) == 16);
+SDL_COMPILE_TIME_ASSERT(psp_textured_color_vertex_size, sizeof(VertTCV) == 24);
+SDL_COMPILE_TIME_ASSERT(psp_color_vertex_offsets, offsetof(VertCV, x) == 4);
+SDL_COMPILE_TIME_ASSERT(psp_textured_color_vertex_offsets, offsetof(VertTCV, col) == 8 && offsetof(VertTCV, x) == 12);
+SDL_COMPILE_TIME_ASSERT(psp_vertex_alignment, _Alignof(VertV) == 4 && _Alignof(VertCV) == 4 && _Alignof(VertTCV) == 4 && _Alignof(VertTV) == 4);
 
 SDL_COMPILE_TIME_ASSERT(psp_sprite_vertex_size, sizeof(VertTV) == 5 * sizeof(float));
 
