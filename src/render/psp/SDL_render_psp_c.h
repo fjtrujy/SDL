@@ -27,4 +27,13 @@
 #define PSP_FRAME_BUFFER_WIDTH 512
 #define PSP_FRAME_BUFFER_SIZE  (PSP_FRAME_BUFFER_WIDTH * PSP_SCREEN_HEIGHT)
 
+enum SDL_PSP_RenderProps
+{
+    SDL_PSP_RENDERPROPS_FRONTBUFFER,
+    SDL_PSP_RENDERPROPS_BACKBUFFER,
+};
+
+int SDL_PSP_RenderGetProp(SDL_Renderer *renderer, enum SDL_PSP_RenderProps which, void **out);
+int SDL_PSP_UtilityDialog(SDL_Renderer *renderer, bool begin);
+
 #endif // SDL_VIDEO_RENDER_PSP_C_H
