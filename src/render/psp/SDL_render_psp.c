@@ -192,6 +192,9 @@ struct PSP_Texture
     Uint64 last_used;
     Uint64 last_submission;
     bool locked;
+    SDL_Rect locked_rect;
+    bool border_dirty;
+    bool full_writeback;
     uint32_t textureWidth;   /**< Texture width (power of two). */
     uint32_t textureHeight;  /**< Texture height (power of two). */
     uint32_t width;          /**< Image width. */
@@ -590,6 +593,7 @@ static int makeTargetResident(SDL_Renderer *renderer, SDL_Texture *texture)
     SDL_free(psp_tex->data);
     psp_tex->data = vram;
     psp_tex->storage = PSP_TEXTURE_VRAM_LINEAR;
+    psp_tex->border_dirty = true;
     return 0;
 }
 
@@ -950,11 +954,22 @@ static bool PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_
     psp_tex->format = pixelFormatToPSPFMT(texture->format);
     psp_tex->textureWidth = calculateNextPow2(texture->w);
     psp_tex->textureHeight = calculateNextPow2(texture->h);
-    psp_tex->width = calculatePitchForTextureFormatAndAccess(texture->w, psp_tex->format, texture->access);
-    psp_tex->height = texture->h;
+    /* Replicate the logical edge for linear filtering of NPOT textures. */
+    psp_tex->width = calculatePitchForTextureFormatAndAccess(texture->w + (texture->w < psp_tex->textureWidth), psp_tex->format, texture->access);
+    psp_tex->height = texture->h + (texture->h < psp_tex->textureHeight);
+    if (texture->access == SDL_TEXTUREACCESS_TARGET &&
+        getMemorySize(psp_tex->width, psp_tex->height, psp_tex->format) > data->target_capacity) {
+        /* Preserve the original admission limit. Prefer the inexpensive
+         * bottom row over an extra 64-pixel draw-buffer pitch. */
+        psp_tex->width = calculatePitchForTextureFormatAndAccess(texture->w, psp_tex->format, texture->access);
+        if (getMemorySize(psp_tex->width, psp_tex->height, psp_tex->format) > data->target_capacity) {
+            psp_tex->height = texture->h;
+        }
+    }
+    psp_tex->border_dirty = texture->access == SDL_TEXTUREACCESS_TARGET;
     psp_tex->pitch = psp_tex->width * SDL_BYTESPERPIXEL(texture->format);
     psp_tex->swizzledWidth = psp_tex->format == GU_PSM_T8 ? SDL_max(psp_tex->textureWidth, psp_tex->width) : psp_tex->textureWidth;
-    psp_tex->swizzledHeight = calculateHeightForSwizzledTexture(texture->h, psp_tex->format);
+    psp_tex->swizzledHeight = calculateHeightForSwizzledTexture(psp_tex->height, psp_tex->format);
     psp_tex->swizzledPitch = psp_tex->swizzledWidth * SDL_BYTESPERPIXEL(texture->format);
     psp_tex->size = getMemorySize(psp_tex->width, psp_tex->height, psp_tex->format);
     psp_tex->swizzledSize = getMemorySize(psp_tex->swizzledWidth, psp_tex->swizzledHeight, psp_tex->format);
@@ -991,11 +1006,23 @@ static bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
 {
     PSP_Texture *psp_tex = (PSP_Texture *)texture->internal;
 
+    if (!rect || !pixels || !pitch) {
+        return SDL_SetError("Invalid PSP texture lock arguments");
+    }
+    if (rect->x < 0 || rect->y < 0 || rect->w <= 0 || rect->h <= 0 ||
+        rect->w > texture->w || rect->h > texture->h ||
+        rect->x > texture->w - rect->w || rect->y > texture->h - rect->h) {
+        return SDL_SetError("PSP texture lock rectangle is out of bounds");
+    }
+    if (psp_tex->locked) {
+        return SDL_SetError("PSP texture is already locked");
+    }
+
     if (checkQueueCompletion(renderer->internal) < 0) {
         return false;
     }
 
-    // How a pointer to the texture data is returned it need to be unswizzled before it can be used
+    const bool was_swizzled = textureIsSwizzled(psp_tex);
     if (prepareTextureForDownload(texture) < 0) {
         return false;
     }
@@ -1004,6 +1031,8 @@ static bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
         (void *)((Uint8 *)psp_tex->data + rect->y * psp_tex->pitch +
                  rect->x * SDL_BYTESPERPIXEL(texture->format));
     *pitch = psp_tex->pitch;
+    psp_tex->locked_rect = *rect;
+    psp_tex->full_writeback = was_swizzled;
     psp_tex->locked = true;
 
     return true;
@@ -1011,9 +1040,47 @@ static bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
 
 static void PSP_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *texture)
 {
-    PSP_Texture *psp_tex = (PSP_Texture *)texture->internal;
-
-    sceKernelDcacheWritebackRange(psp_tex->data, psp_tex->size);
+    PSP_Texture *psp_tex = texture->internal;
+    if (!psp_tex->locked) {
+        return;
+    }
+    const int bpp = SDL_BYTESPERPIXEL(texture->format);
+    const SDL_Rect *rect = &psp_tex->locked_rect;
+    Uint8 *pixels = psp_tex->data;
+    const size_t first = rect->y * psp_tex->pitch + rect->x * bpp;
+    size_t last = (rect->y + rect->h - 1) * psp_tex->pitch + (rect->x + rect->w) * bpp;
+    if (texture->access != SDL_TEXTUREACCESS_TARGET) {
+        const bool right_edge = texture->w < psp_tex->textureWidth && rect->x + rect->w == texture->w;
+        if (right_edge) {
+            Uint8 *right = pixels + rect->y * psp_tex->pitch + texture->w * bpp;
+            switch (bpp) {
+            case 1:
+                for (int y = 0; y < rect->h; ++y, right += psp_tex->pitch) right[0] = right[-1];
+                break;
+            case 2:
+                for (int y = 0; y < rect->h; ++y, right += psp_tex->pitch) SDL_memcpy(right, right - 2, 2);
+                break;
+            case 4:
+                for (int y = 0; y < rect->h; ++y, right += psp_tex->pitch) SDL_memcpy(right, right - 4, 4);
+                break;
+            }
+            last += bpp;
+        }
+        if (texture->h < psp_tex->textureHeight && rect->y + rect->h == texture->h) {
+            Uint8 *bottom = pixels + texture->h * psp_tex->pitch + rect->x * bpp;
+            SDL_memcpy(bottom, bottom - psp_tex->pitch, (rect->w + right_edge) * bpp);
+            last += psp_tex->pitch;
+        }
+    } else {
+        psp_tex->border_dirty = true;
+    }
+    /* A newly unswizzled allocation is entirely CPU-written. All other
+     * mutations own only the touched rectangle and its replicated edges. */
+    if (psp_tex->full_writeback) {
+        sceKernelDcacheWritebackRange(pixels, psp_tex->size);
+    } else {
+        sceKernelDcacheWritebackRange(pixels + first, last - first);
+    }
     psp_tex->locked = false;
 }
 
@@ -1731,6 +1798,47 @@ static int drawVertices(PSP_RenderData *data, int primitive, int vtype,
 /* GU state is shared by consecutive draws, including list rollovers.
  * Re-establish the image on the first sample of every SDL queue: texture
  * storage and contents may change between queues. */
+/* Same-buffer GE transfers copy the logical edge into the next texel.
+ * Reserve the transfer sequence AND the following draw state budget.
+ * Targets never use swizzled storage. No CPU readback or extra fence. */
+static int prepareTargetBorder(PSP_RenderData *data, SDL_Texture *texture, const SDL_RenderCommand *cmd)
+{
+    PSP_Texture *t = texture->internal;
+    if (texture->access != SDL_TEXTUREACCESS_TARGET ||
+        cmd->data.draw.texture_scale_mode != SDL_SCALEMODE_LINEAR ||
+        !t->border_dirty) {
+        return 0;
+    }
+    const int w = texture->w, h = texture->h;
+    const bool right = w < t->textureWidth && w < t->width;
+    const bool bottom = h < t->textureHeight && h < t->height;
+    if (right || bottom) {
+        if (reserveGPUListSpace(data, 2 * GPU_DRAW_BUDGET_BYTES) < 0) {
+            return -1;
+        }
+        if (right) {
+            sceGuCopyImage(t->format, w - 1, 0, 1, h, t->width, t->data,
+                           w, 0, t->width, t->data);
+        }
+        if (bottom) {
+            sceGuCopyImage(t->format, 0, h - 1, w + right, 1, t->width, t->data,
+                           0, h, t->width, t->data);
+        }
+        sceGuTexSync();
+        sceGuTexFlush();
+    }
+    t->border_dirty = false;
+    return 0;
+}
+static void invalidateTargetBorders(SDL_Renderer *renderer)
+{
+    for (SDL_Texture *t = renderer->textures; t; t = t->next) {
+        if (t->access == SDL_TEXTUREACCESS_TARGET && t->internal) {
+            ((PSP_Texture *)t->internal)->border_dirty = true;
+        }
+    }
+}
+
 static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
                         const PSP_Texture *texture, bool targetTexture, const SDL_RenderCommand *cmd)
 {
@@ -2090,6 +2198,9 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
     if (startGPUList(data) < 0) {
         return -1;
     }
+    if (data->bound_target) {
+        ((PSP_Texture *)data->bound_target->internal)->border_dirty = true;
+    }
     if (data->target_dirty) {
         /* The new segment may have less than the full allocation available. */
         if (reserveGPUListSpace(data, GPU_DRAW_BUDGET_BYTES) < 0) {
@@ -2341,6 +2452,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                     count = expanded_count;
                     finalcmd = expanded_last;
                     prepareTextureForUpload(renderer, texture);
+                    if (prepareTargetBorder(data, texture, cmd) < 0) { return -1; }
                     bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET, cmd);
                     setShadeModel(data, GU_FLAT);
                     setBlendMode(data, thisblend);
@@ -2361,6 +2473,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
             }
             PSP_OffsetVertTV(&data->drawstate, verts, count);
             prepareTextureForUpload(renderer, texture);
+            if (prepareTargetBorder(data, texture, cmd) < 0) { return -1; }
 
             bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET, cmd);
 
@@ -2419,6 +2532,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
 
                 PSP_OffsetVertTCV(&data->drawstate, (VertTCV *)verts, count);
                 prepareTextureForUpload(renderer, texture);
+                if (prepareTargetBorder(data, texture, cmd) < 0) { return -1; }
 
                 bindTexture(data, &texture_state, psp_tex, texture->access == SDL_TEXTUREACCESS_TARGET, cmd);
             } else {
@@ -2497,6 +2611,7 @@ static bool PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, 
     }
     data->queue_failed = rc < 0;
     if (rc < 0) {
+        invalidateTargetBorders(renderer);
         data->bound_palette = NULL;
         /* Next queue re-emits target/viewport/clip state. Core queues
          * material state again after discarding a failed queue. */
@@ -2794,6 +2909,9 @@ static void PSP_InvalidateCachedState(SDL_Renderer *renderer)
     // its GE ownership asynchronous; the next queue re-emits target/clip.
     PSP_RenderData *data = renderer->internal;
     data->bound_palette = NULL;
+    if (data->bound_target) {
+        ((PSP_Texture *)data->bound_target->internal)->border_dirty = true;
+    }
     data->drawstate.dirty = true;
     data->target_dirty = true;
 }
