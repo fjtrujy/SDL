@@ -37,6 +37,8 @@ struct SDL_VideoData
 struct SDL_WindowData
 {
     bool uses_gles; // if true window must support OpenGL ES
+    SDL_Renderer *framebuffer_renderer;
+    SDL_PixelFormat framebuffer_format;
 
 };
 
