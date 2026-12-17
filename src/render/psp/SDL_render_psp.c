@@ -139,6 +139,8 @@ typedef struct
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
     bool vsync;
+    bool present_vcount_valid;
+    unsigned int present_vcount;
     Uint8 draw_alpha;
     int draw_filter;
     void *modulation_vertices;   /**< Lazily allocated, owned until GE synchronization. */
@@ -2422,6 +2424,7 @@ int SDL_PSP_UtilityDialog(SDL_Renderer *renderer, bool begin)
     }
     data = renderer->internal;
     data->bound_palette = NULL;
+    data->present_vcount_valid = false;
     if (begin) {
         if (!SDL_FlushRenderer(renderer) || checkQueueCompletion(data) < 0) {
             return -1;
@@ -2507,12 +2510,22 @@ static bool PSP_RenderPresent(SDL_Renderer *renderer)
         }
     }
 
-    if (data->vsync) {
-        sceDisplayWaitVblankStart();
+    /* If rendering already crossed a VBlank, avoid waiting an extra
+     * refresh. Sample after each swap so time spent outside presentation
+     * counts towards the next frame, without owning an interrupt slot. */
+    if (data->vsync && (!data->present_vcount_valid ||
+                        sceDisplayGetVcount() == data->present_vcount)) {
+        if (sceDisplayWaitVblankStart() < 0) {
+            return SDL_SetError("Couldn't wait for PSP VBlank");
+        }
     }
 
     data->backbuffer = data->frontbuffer;
     data->frontbuffer = vabsptr(sceGuSwapBuffers());
+    if (data->vsync) {
+        data->present_vcount = sceDisplayGetVcount();
+        data->present_vcount_valid = true;
+    }
 
     return true;
 }
@@ -2589,7 +2602,10 @@ static bool PSP_SetVSync(SDL_Renderer *renderer, int vsync)
     if (vsync != 0 && vsync != 1) {
         return SDL_Unsupported();
     }
-    data->vsync = vsync != 0;
+    if (data->vsync != (vsync != 0)) {
+        data->present_vcount_valid = false;
+        data->vsync = vsync != 0;
+    }
     return true;
 }
 
