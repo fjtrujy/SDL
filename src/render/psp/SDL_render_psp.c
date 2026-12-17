@@ -93,11 +93,18 @@ typedef struct
     const void *address;
     Uint32 width, height, pitch;
     int format, swizzled, filter, wrap_u, wrap_v;
+    const void *palette;
     bool valid;
 } PSP_TextureState;
 
 
 typedef struct PSP_Texture PSP_Texture;
+
+typedef struct PSP_Palette
+{
+    struct PSP_Palette *retired_next;
+    Uint32 colors[256] __attribute__((aligned(64)));
+} PSP_Palette;
 
 /* Only IDLE and SUBMITTED allow a new GU list to start. */
 typedef enum
@@ -141,6 +148,7 @@ typedef struct
     size_t next_list_offset; /**< Aligned start of the active or next segment. */
     size_t list_capacity;   /**< Bytes remaining at the active segment start. */
     PSP_Texture *retired_textures;
+    PSP_Palette *retired_palettes;
 } PSP_RenderData;
 
 typedef enum
@@ -170,6 +178,7 @@ struct PSP_Texture
     uint32_t swizzledSize;   /**< Swizzled image size in bytes. */
     uint8_t format;          /**< Image format - one of ::pgePixelFormat. */
     PSP_Texture *retired_next;
+    PSP_Palette *palette;
 };
 
 typedef struct
@@ -233,6 +242,11 @@ static int waitPendingGPUList(PSP_RenderData *data)
             PSP_Texture *texture = data->retired_textures;
             data->retired_textures = texture->retired_next;
             releaseRetiredTexture(texture);
+        }
+        while (data->retired_palettes) {
+            PSP_Palette *palette = data->retired_palettes;
+            data->retired_palettes = palette->retired_next;
+            SDL_aligned_free(palette);
         }
     }
     return 0;
@@ -306,6 +320,8 @@ static inline unsigned int getMemorySize(unsigned int width, unsigned int height
 static inline int pixelFormatToPSPFMT(Uint32 format)
 {
     switch (format) {
+    case SDL_PIXELFORMAT_INDEX8:
+        return GU_PSM_T8;
     case SDL_PIXELFORMAT_BGR565:
         return GU_PSM_5650;
     case SDL_PIXELFORMAT_ABGR1555:
@@ -322,6 +338,8 @@ static inline int pixelFormatToPSPFMT(Uint32 format)
 static inline int calculatePitchForTextureFormat(int width, int format)
 {
     switch (format) {
+    case GU_PSM_T8:
+        return (width + 15) & ~15;
     case GU_PSM_5650:
     case GU_PSM_5551:
     case GU_PSM_4444:
@@ -346,6 +364,8 @@ static inline int calculatePitchForTextureFormatAndAccess(int width, int format,
 static inline int calculateHeightForSwizzledTexture(int height, int format)
 {
     switch (format) {
+    case GU_PSM_T8:
+        return (height + 7) & ~7;
     case GU_PSM_5650:
     case GU_PSM_5551:
     case GU_PSM_4444:
@@ -754,6 +774,72 @@ static bool PSP_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMode blendMod
     }
 }
 
+/* Palette data is read by the GE when CLUTLOAD executes, not when the
+ * CPU records the command. SDL flushes dependent queued draws before
+ * updating a palette, but the submitted lists may still own its bytes. */
+static bool PSP_CreatePalette(SDL_Renderer *renderer, SDL_TexturePalette *palette)
+{
+    palette->internal = SDL_aligned_alloc_zero(64, sizeof(PSP_Palette));
+    return palette->internal != NULL;
+}
+
+static bool PSP_UpdatePalette(SDL_Renderer *renderer, SDL_TexturePalette *palette, int ncolors, SDL_Color *colors)
+{
+    PSP_Palette *psp_palette = palette->internal;
+    int i;
+    if (!psp_palette || ncolors < 0 || ncolors > 256) {
+        return SDL_InvalidParamError("palette");
+    }
+    if (checkQueueCompletion(renderer->internal) < 0) {
+        return false;
+    }
+    for (i = 0; i < ncolors; ++i) {
+        psp_palette->colors[i] = GU_RGBA(colors[i].r, colors[i].g, colors[i].b, colors[i].a);
+    }
+    SDL_memset(psp_palette->colors + ncolors, 0, (256 - ncolors) * sizeof(Uint32));
+    sceKernelDcacheWritebackRange(psp_palette->colors, sizeof(psp_palette->colors));
+    return true;
+}
+
+static void PSP_DestroyPalette(SDL_Renderer *renderer, SDL_TexturePalette *palette)
+{
+    PSP_RenderData *data = renderer->internal;
+    PSP_Palette *psp_palette = palette->internal;
+    SDL_Texture *texture;
+    palette->internal = NULL;
+    if (!psp_palette) {
+        return;
+    }
+    for (texture = renderer->textures; texture; texture = texture->next) {
+        PSP_Texture *psp_tex = texture->internal;
+        if (psp_tex && psp_tex->palette == psp_palette) {
+            psp_tex->palette = NULL;
+        }
+    }
+    if (waitPendingGPUList(data) < 0) {
+        psp_palette->retired_next = data->retired_palettes;
+        data->retired_palettes = psp_palette;
+        return;
+    }
+    SDL_aligned_free(psp_palette);
+}
+
+/* The core changes texture->palette before calling this hook. If the
+ * previous palette is shared, it need not have flushed the texture's
+ * queued draws. Keep the old backend binding until those draws submit.
+ * A detached palette cannot queue new draws until another is assigned. */
+static bool PSP_ChangeTexturePalette(SDL_Renderer *renderer, SDL_Texture *texture)
+{
+    PSP_Texture *psp_tex = texture->internal;
+    PSP_Palette *palette = texture->palette ? texture->palette->internal : NULL;
+    bool result = true;
+    if (psp_tex->palette != palette && texture->last_command_generation == renderer->render_command_generation) {
+        result = SDL_FlushRenderer(renderer);
+    }
+    psp_tex->palette = palette;
+    return result;
+}
+
 static bool PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_PropertiesID create_props)
 {
     PSP_RenderData *data = renderer->internal;
@@ -769,7 +855,7 @@ static bool PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_
     psp_tex->width = calculatePitchForTextureFormatAndAccess(texture->w, psp_tex->format, texture->access);
     psp_tex->height = texture->h;
     psp_tex->pitch = psp_tex->width * SDL_BYTESPERPIXEL(texture->format);
-    psp_tex->swizzledWidth = psp_tex->textureWidth;
+    psp_tex->swizzledWidth = psp_tex->format == GU_PSM_T8 ? SDL_max(psp_tex->textureWidth, psp_tex->width) : psp_tex->textureWidth;
     psp_tex->swizzledHeight = calculateHeightForSwizzledTexture(texture->h, psp_tex->format);
     psp_tex->swizzledPitch = psp_tex->swizzledWidth * SDL_BYTESPERPIXEL(texture->format);
     psp_tex->size = getMemorySize(psp_tex->width, psp_tex->height, psp_tex->format);
@@ -1478,6 +1564,14 @@ static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
     const bool image_changed = !state->valid || state->address != texture->data ||
                                    state->width != texture->textureWidth ||
                                    state->height != texture->textureHeight || state->pitch != pitch;
+    if (texture->format == GU_PSM_T8) {
+        const PSP_Palette *palette = texture->palette;
+        if (!state->valid || state->palette != palette) {
+            sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
+            sceGuClutLoad(32, palette->colors);
+            state->palette = palette;
+        }
+    }
     if (mode_changed) {
         sceGuTexMode(texture->format, 0, 0, swizzled);
         state->format = texture->format;
@@ -2447,6 +2541,7 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
         !SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_ABGR1555) ||
         !SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_ABGR4444) ||
         !SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_ABGR8888) ||
+        !SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_INDEX8) ||
         !SDL_SetNumberProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 512)) {
         return false;
     }
@@ -2541,6 +2636,10 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     renderer->WindowEvent = PSP_WindowEvent;
     renderer->SupportsBlendMode = PSP_SupportsBlendMode;
     renderer->CreateTexture = PSP_CreateTexture;
+    renderer->CreatePalette = PSP_CreatePalette;
+    renderer->UpdatePalette = PSP_UpdatePalette;
+    renderer->DestroyPalette = PSP_DestroyPalette;
+    renderer->ChangeTexturePalette = PSP_ChangeTexturePalette;
     renderer->UpdateTexture = PSP_UpdateTexture;
     renderer->LockTexture = PSP_LockTexture;
     renderer->UnlockTexture = PSP_UnlockTexture;
