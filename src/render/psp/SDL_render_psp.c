@@ -1078,6 +1078,7 @@ static bool PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
             renderer->target = previous;
             renderer->view = previous ? &previous->view : &renderer->main_view;
             renderer->current_colorspace = previous ? previous->colorspace : renderer->output_colorspace;
+            SDL_SetRenderColorScale(renderer, renderer->desired_color_scale);
             return false;
         }
     }
@@ -1097,6 +1098,7 @@ static bool PSP_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
         renderer->target = previous;
         renderer->view = previous ? &previous->view : &renderer->main_view;
         renderer->current_colorspace = previous ? previous->colorspace : renderer->output_colorspace;
+        SDL_SetRenderColorScale(renderer, renderer->desired_color_scale);
         return SDL_OutOfMemory();
     }
     selectRenderTarget(data, texture);
