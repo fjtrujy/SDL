@@ -50,6 +50,7 @@ SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PS
  * arenas use synchronous completion, except after an unsuccessful fence. */
 #define PSP_MAX_RETAINED_VERTEX_BYTES (256u * 1024u)
 #define PSP_RETAINED_ARENAS 4
+#define PSP_MAX_RETIRED_PALETTE_VERSIONS 8
 #define PSP_MAX_INFLIGHT_LISTS 4
 #define PSP_MIN_LIST_SEGMENT_BYTES 2048u
 
@@ -100,10 +101,16 @@ typedef struct
 
 typedef struct PSP_Texture PSP_Texture;
 
+typedef struct PSP_PaletteVersion
+{
+    struct PSP_PaletteVersion *retired_next;
+    Uint64 last_fence_epoch;
+    Uint32 colors[256] __attribute__((aligned(64)));
+} PSP_PaletteVersion;
+
 typedef struct PSP_Palette
 {
-    struct PSP_Palette *retired_next;
-    Uint32 colors[256] __attribute__((aligned(64)));
+    PSP_PaletteVersion *current;
 } PSP_Palette;
 
 /* Only IDLE and SUBMITTED allow a new GU list to start. */
@@ -148,7 +155,11 @@ typedef struct
     size_t next_list_offset; /**< Aligned start of the active or next segment. */
     size_t list_capacity;   /**< Bytes remaining at the active segment start. */
     PSP_Texture *retired_textures;
-    PSP_Palette *retired_palettes;
+    PSP_PaletteVersion *retired_palettes;
+    Uint64 palette_fence_epoch;
+    unsigned int retired_palette_count;
+    PSP_PaletteVersion *spare_palettes;
+    unsigned int spare_palette_count;
 } PSP_RenderData;
 
 typedef enum
@@ -234,6 +245,7 @@ static int waitPendingGPUList(PSP_RenderData *data)
             return (SDL_SetError("Couldn't retire PSP GPU list"), -1);
         }
         data->list_state = PSP_LIST_IDLE;
+        ++data->palette_fence_epoch;
         data->modulation_used = 0;
         data->retained_count = 0;
         data->list_count = 0;
@@ -244,10 +256,17 @@ static int waitPendingGPUList(PSP_RenderData *data)
             releaseRetiredTexture(texture);
         }
         while (data->retired_palettes) {
-            PSP_Palette *palette = data->retired_palettes;
+            PSP_PaletteVersion *palette = data->retired_palettes;
             data->retired_palettes = palette->retired_next;
-            SDL_aligned_free(palette);
+            if (data->spare_palette_count < PSP_MAX_RETIRED_PALETTE_VERSIONS) {
+                palette->retired_next = data->spare_palettes;
+                data->spare_palettes = palette;
+                ++data->spare_palette_count;
+            } else {
+                SDL_aligned_free(palette);
+            }
         }
+        data->retired_palette_count = 0;
     }
     return 0;
 }
@@ -774,30 +793,83 @@ static bool PSP_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMode blendMod
     }
 }
 
-/* Palette data is read by the GE when CLUTLOAD executes, not when the
- * CPU records the command. SDL flushes dependent queued draws before
- * updating a palette, but the submitted lists may still own its bytes. */
+/* Palette versions are immutable while a GE CLUTLOAD may read them.
+ * Fence epochs change at every successful completion, including list
+ * rollovers within a queue. Only a CLUTLOAD references the backing bytes. */
+static PSP_PaletteVersion *createPaletteVersion(PSP_RenderData *data)
+{
+    PSP_PaletteVersion *version = data->spare_palettes;
+    if (version) {
+        data->spare_palettes = version->retired_next;
+        --data->spare_palette_count;
+        version->retired_next = NULL;
+    } else {
+        version = SDL_aligned_alloc_zero(64, sizeof(*version));
+    }
+    if (version) {
+        version->last_fence_epoch = SDL_MAX_UINT64;
+    }
+    return version;
+}
+
+static void retirePaletteVersion(PSP_RenderData *data, PSP_PaletteVersion *version)
+{
+    version->retired_next = data->retired_palettes;
+    data->retired_palettes = version;
+    ++data->retired_palette_count;
+}
+
 static bool PSP_CreatePalette(SDL_Renderer *renderer, SDL_TexturePalette *palette)
 {
-    palette->internal = SDL_aligned_alloc_zero(64, sizeof(PSP_Palette));
-    return palette->internal != NULL;
+    PSP_Palette *psp_palette = SDL_calloc(1, sizeof(*psp_palette));
+    if (!psp_palette) {
+        return false;
+    }
+    psp_palette->current = createPaletteVersion(renderer->internal);
+    if (!psp_palette->current) {
+        SDL_free(psp_palette);
+        return false;
+    }
+    palette->internal = psp_palette;
+    return true;
 }
 
 static bool PSP_UpdatePalette(SDL_Renderer *renderer, SDL_TexturePalette *palette, int ncolors, SDL_Color *colors)
 {
+    PSP_RenderData *data = renderer->internal;
     PSP_Palette *psp_palette = palette->internal;
+    PSP_PaletteVersion *version;
     int i;
     if (!psp_palette || ncolors < 0 || ncolors > 256) {
         return SDL_InvalidParamError("palette");
     }
-    if (checkQueueCompletion(renderer->internal) < 0) {
-        return false;
+    if (data->list_state > PSP_LIST_SUBMITTED || data->queue_failed) {
+        if (checkQueueCompletion(data) < 0) {
+            return false;
+        }
+    }
+    version = psp_palette->current;
+    if (data->list_state == PSP_LIST_SUBMITTED && version->last_fence_epoch == data->palette_fence_epoch) {
+        PSP_PaletteVersion *replacement = NULL;
+        /* Bound extra storage across all live palettes, not per texture.
+         * On allocation pressure, use the original synchronous path. */
+        if (data->retired_palette_count < PSP_MAX_RETIRED_PALETTE_VERSIONS) {
+            replacement = createPaletteVersion(data);
+        }
+        if (replacement) {
+            retirePaletteVersion(data, version);
+            psp_palette->current = version = replacement;
+        } else {
+            if (checkQueueCompletion(data) < 0) {
+                return false;
+            }
+        }
     }
     for (i = 0; i < ncolors; ++i) {
-        psp_palette->colors[i] = GU_RGBA(colors[i].r, colors[i].g, colors[i].b, colors[i].a);
+        version->colors[i] = GU_RGBA(colors[i].r, colors[i].g, colors[i].b, colors[i].a);
     }
-    SDL_memset(psp_palette->colors + ncolors, 0, (256 - ncolors) * sizeof(Uint32));
-    sceKernelDcacheWritebackRange(psp_palette->colors, sizeof(psp_palette->colors));
+    SDL_memset(version->colors + ncolors, 0, (256 - ncolors) * sizeof(Uint32));
+    sceKernelDcacheWritebackRange(version->colors, sizeof(version->colors));
     return true;
 }
 
@@ -817,11 +889,11 @@ static void PSP_DestroyPalette(SDL_Renderer *renderer, SDL_TexturePalette *palet
         }
     }
     if (waitPendingGPUList(data) < 0) {
-        psp_palette->retired_next = data->retired_palettes;
-        data->retired_palettes = psp_palette;
-        return;
+        retirePaletteVersion(data, psp_palette->current);
+    } else {
+        SDL_aligned_free(psp_palette->current);
     }
-    SDL_aligned_free(psp_palette);
+    SDL_free(psp_palette);
 }
 
 /* The core changes texture->palette before calling this hook. If the
@@ -1565,10 +1637,11 @@ static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
                                    state->width != texture->textureWidth ||
                                    state->height != texture->textureHeight || state->pitch != pitch;
     if (texture->format == GU_PSM_T8) {
-        const PSP_Palette *palette = texture->palette;
+        PSP_PaletteVersion *palette = texture->palette->current;
         if (!state->valid || state->palette != palette) {
             sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
             sceGuClutLoad(32, palette->colors);
+            palette->last_fence_epoch = data->palette_fence_epoch;
             state->palette = palette;
         }
     }
@@ -2479,6 +2552,11 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
             for (i = 0; i < PSP_RETAINED_ARENAS; ++i) {
                 SDL_free(data->retained_vertices[i]);
             }
+        }
+        while (data->spare_palettes) {
+            PSP_PaletteVersion *version = data->spare_palettes;
+            data->spare_palettes = version->retired_next;
+            SDL_aligned_free(version);
         }
         sceDisplayWaitVblankStart();
         sceGuDisplay(GU_FALSE);
