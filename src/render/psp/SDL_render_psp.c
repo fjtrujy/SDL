@@ -56,7 +56,19 @@ SDL_COMPILE_TIME_ASSERT(psp_gpu_list_size, PSP_GPU_LIST_SIZE_BYTES >= 2048 && PS
 
 static inline Uint8 quantizeColor(float value, float scale)
 {
-    return (Uint8)SDL_roundf(SDL_clamp(value * scale, 0.0f, 1.0f) * 255.0f);
+    const float scaled = value * scale;
+    if (!(scaled > 0.0f)) {
+        return 0;
+    }
+    if (scaled >= 1.0f) {
+        return 255;
+    }
+    /* Exact positive round-to-nearest, ties away from zero. Avoid the
+     * out-of-line libm roundf call and the unsigned float conversion.
+     * Adding 0.5f directly can misround near a half-integer. */
+    const float channel = scaled * 255.0f;
+    const int whole = (int)channel;
+    return (Uint8)(whole + (channel - (float)whole >= 0.5f));
 }
 
 static inline Uint32 packColor(const SDL_FColor *color, float scale)
@@ -1216,13 +1228,86 @@ static bool isAxisAlignedQuad(const SDL_RenderCommand *cmd,
     return true;
 }
 
+/* Indexed triangles often share two corners. Convert each shared vertex
+ * once, then duplicate the exact packed vertex. Preserve triangle order,
+ * vertex layout, interpolation, and sampling; no rasterizer substitution. */
+typedef struct
+{
+    const Uint8 *xy, *color, *uv;
+    int xy_stride, color_stride, uv_stride;
+    float sx, sy, tw, th, scale;
+    Uint32 uniform;
+    bool constant_color;
+} PSP_GeometryInput;
+
+SDL_FORCE_INLINE Uint32 geometryColor(const PSP_GeometryInput *g, int index)
+{
+    if (g->constant_color) {
+        return g->uniform;
+    }
+    return packColor((const SDL_FColor *)(g->color + index * g->color_stride), g->scale);
+}
+
+SDL_FORCE_INLINE void convertCV(VertCV *v, const PSP_GeometryInput *g, int index)
+{
+    const float *p = (const float *)(g->xy + index * g->xy_stride);
+    v->x = p[0] * g->sx;
+    v->y = p[1] * g->sy;
+    v->z = 0.0f;
+    v->col = geometryColor(g, index);
+}
+
+SDL_FORCE_INLINE void convertTCV(VertTCV *v, const PSP_GeometryInput *g, int index)
+{
+    const float *p = (const float *)(g->xy + index * g->xy_stride);
+    const float *t = (const float *)(g->uv + index * g->uv_stride);
+    v->x = p[0] * g->sx;
+    v->y = p[1] * g->sy;
+    v->z = 0.0f;
+    v->col = geometryColor(g, index);
+    v->u = t[0] * g->tw;
+    v->v = t[1] * g->th;
+}
+
+/* Index width is selected outside the hot loop. The common 32-bit
+ * index path recognizes two triangles sharing vertices 0 and 2. */
+#define PSP_CONVERT_GEOMETRY(V, CONVERT)                                           \
+    do {                                                                          \
+        V *v = (V *)allocateVertices(renderer, count, sizeof(V),                   \
+                                      &cmd->data.draw.first);                      \
+        if (!v) { return false; }                                                 \
+        if (size_indices == 4) {                                                  \
+            const Uint32 *ix = indices;                                           \
+            int i = 0, next_triangle = 3;                                         \
+            while (i < count) {                                                   \
+                CONVERT(v + i, &g, ix[i]);                                         \
+                ++i;                                                              \
+                if (i == next_triangle && i < count) {                             \
+                    next_triangle += 3;                                           \
+                    if (i + 2 < count && ix[i - 3] == ix[i] &&                     \
+                        ix[i - 1] == ix[i + 1]) {                                  \
+                        v[i] = v[i - 3];                                          \
+                        v[i + 1] = v[i - 1];                                      \
+                        i += 2;                                                   \
+                    }                                                             \
+                }                                                                 \
+            }                                                                     \
+        } else {                                                                  \
+            for (int i = 0; i < count; ++i) {                                     \
+                int index = i;                                                    \
+                if (size_indices == 2) index = ((const Uint16 *)indices)[i];       \
+                else if (size_indices == 1) index = ((const Uint8 *)indices)[i];    \
+                CONVERT(v + i, &g, index);                                        \
+            }                                                                     \
+        }                                                                         \
+    } while (0)
+
 static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                              const float *xy, int xy_stride, const SDL_FColor *color, int color_stride, const float *uv, int uv_stride,
                              int num_vertices, const void *indices, int num_indices, int size_indices,
                              float scale_x, float scale_y)
 {
-    int i;
-    int count = indices ? num_indices : num_vertices;
+    const int count = indices ? num_indices : num_vertices;
     if (isAxisAlignedQuad(cmd, texture, xy, xy_stride, color_stride,
                           uv, uv_stride, num_vertices, indices, num_indices,
                           size_indices, scale_x, scale_y)) {
@@ -1232,80 +1317,24 @@ static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SD
     }
     cmd->data.draw.count = count;
     size_indices = indices ? size_indices : 0;
-
-    if (texture) {
-        VertTCV *vertices = (VertTCV *)allocateVertices(renderer, count, sizeof(VertTCV), &cmd->data.draw.first);
-
-        if (!vertices) {
-            return false;
-        }
-
-        for (i = 0; i < count; i++) {
-            int j;
-            float *xy_;
-            float *uv_;
-            SDL_FColor col_;
-            if (size_indices == 4) {
-                j = ((const Uint32 *)indices)[i];
-            } else if (size_indices == 2) {
-                j = ((const Uint16 *)indices)[i];
-            } else if (size_indices == 1) {
-                j = ((const Uint8 *)indices)[i];
-            } else {
-                j = i;
-            }
-
-            xy_ = (float *)((char *)xy + j * xy_stride);
-            col_ = *(const SDL_FColor *)((char *)color + j * color_stride);
-            uv_ = (float *)((char *)uv + j * uv_stride);
-
-            vertices->x = xy_[0] * scale_x;
-            vertices->y = xy_[1] * scale_y;
-            vertices->z = 0;
-
-            vertices->col = packColor(&col_, cmd->data.draw.color_scale);
-
-            vertices->u = uv_[0] * texture->w;
-            vertices->v = uv_[1] * texture->h;
-
-            vertices++;
-        }
-
-    } else {
-        VertCV *vertices = (VertCV *)allocateVertices(renderer, count, sizeof(VertCV), &cmd->data.draw.first);
-
-        if (!vertices) {
-            return false;
-        }
-
-        for (i = 0; i < count; i++) {
-            int j;
-            float *xy_;
-            SDL_FColor col_;
-            if (size_indices == 4) {
-                j = ((const Uint32 *)indices)[i];
-            } else if (size_indices == 2) {
-                j = ((const Uint16 *)indices)[i];
-            } else if (size_indices == 1) {
-                j = ((const Uint8 *)indices)[i];
-            } else {
-                j = i;
-            }
-
-            xy_ = (float *)((char *)xy + j * xy_stride);
-            col_ = *(const SDL_FColor *)((char *)color + j * color_stride);
-
-            vertices->x = xy_[0] * scale_x;
-            vertices->y = xy_[1] * scale_y;
-            vertices->z = 0;
-            vertices->col = packColor(&col_, cmd->data.draw.color_scale);
-
-            vertices++;
-        }
+    PSP_GeometryInput g = {
+        .xy = (const Uint8 *)xy, .color = (const Uint8 *)color, .uv = (const Uint8 *)uv,
+        .xy_stride = xy_stride, .color_stride = color_stride, .uv_stride = uv_stride,
+        .sx = scale_x, .sy = scale_y, .tw = texture ? texture->w : 0.0f,
+        .th = texture ? texture->h : 0.0f, .scale = cmd->data.draw.color_scale,
+        .constant_color = color_stride == 0
+    };
+    if (g.constant_color) {
+        g.uniform = packColor(color, g.scale);
     }
-
+    if (texture) {
+        PSP_CONVERT_GEOMETRY(VertTCV, convertTCV);
+    } else {
+        PSP_CONVERT_GEOMETRY(VertCV, convertCV);
+    }
     return true;
 }
+#undef PSP_CONVERT_GEOMETRY
 
 static bool PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FRect *rects, int count)
 {
