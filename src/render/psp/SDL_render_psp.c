@@ -94,7 +94,6 @@ typedef struct
     const void *address;
     Uint32 width, height, pitch;
     int format, swizzled, filter, wrap_u, wrap_v;
-    const void *palette;
     bool valid;
 } PSP_TextureState;
 
@@ -155,6 +154,7 @@ typedef struct
     size_t next_list_offset; /**< Aligned start of the active or next segment. */
     size_t list_capacity;   /**< Bytes remaining at the active segment start. */
     PSP_Texture *retired_textures;
+    PSP_PaletteVersion *bound_palette; /* Last CLUTLOAD in the ordered GE stream. */
     PSP_PaletteVersion *retired_palettes;
     Uint64 palette_fence_epoch;
     unsigned int retired_palette_count;
@@ -241,6 +241,7 @@ static int waitPendingGPUList(PSP_RenderData *data)
     }
     if (data->list_state == PSP_LIST_SUBMITTED || data->list_state == PSP_LIST_FENCE_FAILED) {
         if (sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE) < 0) {
+            data->bound_palette = NULL;
             data->list_state = PSP_LIST_FENCE_FAILED;
             return (SDL_SetError("Couldn't retire PSP GPU list"), -1);
         }
@@ -678,6 +679,7 @@ static int finishGPUList(PSP_RenderData *data)
     SDL_assert(data->list_state == PSP_LIST_RECORDING);
     bytes = sceGuFinish();
     if (bytes < 0) {
+        data->bound_palette = NULL;
         data->list_state = PSP_LIST_POISONED;
         return (SDL_SetError("Couldn't finish PSP GPU list"), -1);
     }
@@ -814,6 +816,9 @@ static PSP_PaletteVersion *createPaletteVersion(PSP_RenderData *data)
 
 static void retirePaletteVersion(PSP_RenderData *data, PSP_PaletteVersion *version)
 {
+    if (data->bound_palette == version) {
+        data->bound_palette = NULL;
+    }
     version->retired_next = data->retired_palettes;
     data->retired_palettes = version;
     ++data->retired_palette_count;
@@ -865,6 +870,9 @@ static bool PSP_UpdatePalette(SDL_Renderer *renderer, SDL_TexturePalette *palett
             }
         }
     }
+    if (data->bound_palette == version) {
+        data->bound_palette = NULL;
+    }
     for (i = 0; i < ncolors; ++i) {
         version->colors[i] = GU_RGBA(colors[i].r, colors[i].g, colors[i].b, colors[i].a);
     }
@@ -887,6 +895,9 @@ static void PSP_DestroyPalette(SDL_Renderer *renderer, SDL_TexturePalette *palet
         if (psp_tex && psp_tex->palette == psp_palette) {
             psp_tex->palette = NULL;
         }
+    }
+    if (data->bound_palette == psp_palette->current) {
+        data->bound_palette = NULL;
     }
     if (waitPendingGPUList(data) < 0) {
         retirePaletteVersion(data, psp_palette->current);
@@ -1638,11 +1649,11 @@ static void bindTexture(PSP_RenderData *data, PSP_TextureState *state,
                                    state->height != texture->textureHeight || state->pitch != pitch;
     if (texture->format == GU_PSM_T8) {
         PSP_PaletteVersion *palette = texture->palette->current;
-        if (!state->valid || state->palette != palette) {
+        if (data->bound_palette != palette) {
             sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
             sceGuClutLoad(32, palette->colors);
             palette->last_fence_epoch = data->palette_fence_epoch;
-            state->palette = palette;
+            data->bound_palette = palette;
         }
     }
     if (mode_changed) {
@@ -2319,6 +2330,7 @@ static bool PSP_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, 
     }
     data->queue_failed = rc < 0;
     if (rc < 0) {
+        data->bound_palette = NULL;
         /* Next queue re-emits target/viewport/clip state. Core queues
          * material state again after discarding a failed queue. */
         data->target_dirty = true;
@@ -2409,6 +2421,7 @@ int SDL_PSP_UtilityDialog(SDL_Renderer *renderer, bool begin)
         return (SDL_SetError("Utility dialog requires the PSP renderer"), -1);
     }
     data = renderer->internal;
+    data->bound_palette = NULL;
     if (begin) {
         if (!SDL_FlushRenderer(renderer) || checkQueueCompletion(data) < 0) {
             return -1;
@@ -2595,9 +2608,11 @@ static SDL_Surface *PSP_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect 
 
 static void PSP_InvalidateCachedState(SDL_Renderer *renderer)
 {
+    // Public flush may precede external GE commands: forget CLUT state.
     // SDL_FlushRenderer also serves the early sprite submission path. Keep
     // its GE ownership asynchronous; the next queue re-emits target/clip.
     PSP_RenderData *data = renderer->internal;
+    data->bound_palette = NULL;
     data->drawstate.dirty = true;
     data->target_dirty = true;
 }
