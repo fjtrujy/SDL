@@ -138,6 +138,7 @@ typedef struct
     Uint64 texture_clock;
     Uint64 submission_id;
     uint8_t drawBufferFormat;        /**< GU_PSM_8888 or GU_PSM_5650 or GU_PSM_4444 */
+    bool queued_axis_quads;
     bool vsync;
     bool present_vcount_valid;
     unsigned int present_vcount;
@@ -1156,6 +1157,63 @@ static bool PSP_QueueDrawPoints(SDL_Renderer *renderer, SDL_RenderCommand *cmd, 
     return true;
 }
 
+/* SDL's affine, flipped and tiled helpers submit a four-corner quad
+ * with one constant color and the canonical rectangle index order.
+ * Axis-aligned rectangles can use two GE vertices instead of six.
+ * Keep fractional coordinates, linear filtering and general geometry
+ * on the original triangle path. COPY_EX is a private queue tag here:
+ * this backend does not expose a QueueCopyEx callback. */
+static bool isIntegralSpriteCoordinate(float x)
+{
+    return x >= -2048.0f && x <= 2048.0f && x == (float)(int)x;
+}
+
+static bool isAxisAlignedQuad(const SDL_RenderCommand *cmd,
+                              const SDL_Texture *texture, const float *xy, int xy_stride,
+                              int color_stride, const float *uv, int uv_stride,
+                              int num_vertices, const void *indices, int num_indices,
+                              int size_indices, float scale_x, float scale_y)
+{
+    float x[4], y[4], u[4], v[4];
+    const int *order = indices;
+    int i, a, b;
+    if (!texture || color_stride != 0 || num_vertices != 4 || !indices ||
+        num_indices != 6 || size_indices != sizeof(int) ||
+        cmd->data.draw.texture_scale_mode != SDL_SCALEMODE_NEAREST ||
+        order[0] != 0 || order[1] != 1 || order[2] != 2 ||
+        order[3] != 0 || order[4] != 2 || order[5] != 3) {
+        return false;
+    }
+    for (i = 0; i < 4; ++i) {
+        const float *pos = (const float *)((const char *)xy + i * xy_stride);
+        const float *tex = (const float *)((const char *)uv + i * uv_stride);
+        x[i] = pos[0] * scale_x;
+        y[i] = pos[1] * scale_y;
+        u[i] = tex[0] * texture->w;
+        v[i] = tex[1] * texture->h;
+        if (!isIntegralSpriteCoordinate(x[i]) || !isIntegralSpriteCoordinate(y[i]) ||
+            !isIntegralSpriteCoordinate(u[i]) || !isIntegralSpriteCoordinate(v[i])) {
+            return false;
+        }
+    }
+    if (x[0] != x[3] || x[1] != x[2] || y[0] != y[1] || y[2] != y[3] ||
+        u[0] != u[3] || u[1] != u[2] || v[0] != v[1] || v[2] != v[3] ||
+        x[0] == x[2] || y[0] == y[2]) {
+        return false;
+    }
+    a = x[0] < x[2] ? (y[0] < y[2] ? 0 : 3) : (y[0] < y[2] ? 1 : 2);
+    b = (a + 2) & 3;
+    /* GE sprite and triangle interpolation may choose opposite texels
+     * at nearest-sampling ties on mirrored, nonintegral scale ratios.
+     * Restrict to exact integer magnification (including 1:1). */
+    const int du = SDL_abs((int)(u[b] - u[a]));
+    const int dv = SDL_abs((int)(v[b] - v[a]));
+    if (!du || !dv || (int)(x[b] - x[a]) % du || (int)(y[b] - y[a]) % dv) {
+        return false;
+    }
+    return true;
+}
+
 static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                              const float *xy, int xy_stride, const SDL_FColor *color, int color_stride, const float *uv, int uv_stride,
                              int num_vertices, const void *indices, int num_indices, int size_indices,
@@ -1163,7 +1221,13 @@ static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SD
 {
     int i;
     int count = indices ? num_indices : num_vertices;
-
+    if (isAxisAlignedQuad(cmd, texture, xy, xy_stride, color_stride,
+                          uv, uv_stride, num_vertices, indices, num_indices,
+                          size_indices, scale_x, scale_y)) {
+        PSP_RenderData *data = renderer->internal;
+        cmd->command = SDL_RENDERCMD_COPY_EX;
+        data->queued_axis_quads = true;
+    }
     cmd->data.draw.count = count;
     size_indices = indices ? size_indices : 0;
 
@@ -1916,11 +1980,81 @@ static __attribute__((noinline)) VertTCV *expandModulatedSprites(PSP_RenderData 
 }
 
 
+/* Keep the original six vertices until the compatible batch is known.
+ * Compact only all-quad batches, so mixing a general triangle with a
+ * rectangle cannot increase the number of GE draws. Compact in place
+ * before the initial cache writeback, retaining the original arena. */
+static size_t compactAxisAlignedQuads(SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
+{
+    while (cmd) {
+        if ((cmd->command == SDL_RENDERCMD_COPY_EX || cmd->command == SDL_RENDERCMD_GEOMETRY) && cmd->data.draw.texture) {
+            SDL_RenderCommand *end = cmd;
+            size_t count = cmd->data.draw.count;
+            bool all_quads = cmd->command == SDL_RENDERCMD_COPY_EX;
+            size_t first = cmd->data.draw.first;
+            while (end->next) {
+                SDL_RenderCommand *next = end->next;
+                if ((next->command != SDL_RENDERCMD_COPY_EX && next->command != SDL_RENDERCMD_GEOMETRY) ||
+                    next->data.draw.texture != cmd->data.draw.texture ||
+                    next->data.draw.blend != cmd->data.draw.blend || !sameSampling(cmd, next) ||
+                    next->data.draw.first != first + count * sizeof(VertTCV) ||
+                    count + next->data.draw.count > MAX_VERTICES) {
+                    break;
+                }
+                all_quads = all_quads && next->command == SDL_RENDERCMD_COPY_EX;
+                count += next->data.draw.count;
+                end = next;
+            }
+            if (all_quads) {
+                VertTCV *base = (VertTCV *)((Uint8 *)vertices + first);
+                size_t used = 0;
+                SDL_RenderCommand *q = cmd;
+                for (;;) {
+                    VertTCV *v = (VertTCV *)((Uint8 *)vertices + q->data.draw.first);
+                    const int a = v[0].x < v[2].x ? (v[0].y < v[2].y ? 0 : 5) : (v[0].y < v[2].y ? 1 : 2);
+                    const int b = a == 0 ? 2 : a == 2 ? 0 : a == 1 ? 5 : 1;
+                    const VertTCV top_left = v[a];
+                    const VertTCV bottom_right = v[b];
+                    base[used] = top_left;
+                    base[used + 1] = bottom_right;
+                    q->data.draw.first = first + used * sizeof(VertTCV);
+                    q->data.draw.count = 2;
+                    used += 2;
+                    if (q == end) {
+                        break;
+                    }
+                    q = q->next;
+                }
+                if (first + count * sizeof(VertTCV) == vertsize) {
+                    vertsize = first + used * sizeof(VertTCV);
+                }
+            } else {
+                SDL_RenderCommand *q = cmd;
+                for (;;) {
+                    q->command = SDL_RENDERCMD_GEOMETRY;
+                    if (q == end) {
+                        break;
+                    }
+                    q = q->next;
+                }
+            }
+            cmd = end->next;
+        } else {
+            cmd = cmd->next;
+        }
+    }
+    return vertsize;
+}
+
 static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->internal;
     PSP_TextureState texture_state = { 0 };
 
+    if (data->queued_axis_quads) {
+        vertsize = compactAxisAlignedQuads(cmd, vertices, vertsize);
+        data->queued_axis_quads = false;
+    }
     sceKernelDcacheWritebackRange(vertices, vertsize);
     if (startGPUList(data) < 0) {
         return -1;
@@ -1951,6 +2085,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         case SDL_RENDERCMD_DRAW_LINES:
         case SDL_RENDERCMD_FILL_RECTS:
         case SDL_RENDERCMD_COPY:
+        case SDL_RENDERCMD_COPY_EX:
         case SDL_RENDERCMD_GEOMETRY:
             /* A draw with scissor, texture, shade, blend
              * and draw commands. Vertices are submitted directly. */
@@ -2208,8 +2343,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
 
             break;
         }
-        case SDL_RENDERCMD_COPY_EX: /* unused */
-            break;
+        case SDL_RENDERCMD_COPY_EX: /* Colored axis-aligned quads. */
         case SDL_RENDERCMD_GEOMETRY:
         {
             SDL_Texture *texture = cmd->data.draw.texture;
@@ -2230,7 +2364,7 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 const size_t nextcount = nextcmd->data.draw.count;
                 const SDL_BlendMode nextblend = nextcmd->data.draw.blend;
 
-                if (nextcmdtype != SDL_RENDERCMD_GEOMETRY ||
+                if (nextcmdtype != cmd->command ||
                     texture != nexttexture ||
                     (texture && !sameSampling(cmd, nextcmd)) ||
                     (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
@@ -2261,9 +2395,9 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 PSP_OffsetVertCV(&data->drawstate, (VertCV *)verts, count);
             }
 
-            setShadeModel(data, GU_SMOOTH);
+            setShadeModel(data, cmd->command == SDL_RENDERCMD_COPY_EX ? GU_FLAT : GU_SMOOTH);
             setBlendMode(data, thisblend);
-            if (drawVertices(data, GU_TRIANGLES, vtype, count, verts, structSize, texture ? (PSP_Texture *)texture->internal : NULL) < 0) {
+            if (drawVertices(data, cmd->command == SDL_RENDERCMD_COPY_EX ? GU_SPRITES : GU_TRIANGLES, vtype, count, verts, structSize, texture ? (PSP_Texture *)texture->internal : NULL) < 0) {
                 return -1;
             }
 
