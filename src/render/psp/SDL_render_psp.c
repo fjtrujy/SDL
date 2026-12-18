@@ -1094,7 +1094,69 @@ static void PSP_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *texture)
     psp_tex->locked = false;
 }
 
-static bool PSP_UpdateTexture(SDL_Renderer *renderer, SDL_Texture *texture,
+/* The GE only samples static textures. Retire queued samples before
+ * updating their existing tiles, and keep the allocation and layout.
+ * The PSP linker places this uncommon path after the main text section. */
+static void writeSwizzledRow(Uint8 *tiles, int pitch, int y, int x,
+                            const Uint8 *pixels, int length)
+{
+    Uint8 *row = tiles + (y & ~7) * pitch + (y & 7) * 16;
+    while (length > 0) {
+        const int offset = x & 15;
+        const int bytes = SDL_min(length, 16 - offset);
+        SDL_memcpy(row + (x >> 4) * 128 + offset, pixels, bytes);
+        x += bytes;
+        pixels += bytes;
+        length -= bytes;
+    }
+}
+
+static __attribute__((noinline, section(".psp_swizzled_update")))
+bool updateSwizzledTexture(SDL_Renderer *renderer, SDL_Texture *texture,
+                           const SDL_Rect *rect, const Uint8 *pixels, int pitch)
+{
+    PSP_Texture *psp_tex = texture->internal;
+    if (!rect) {
+        return SDL_SetError("Invalid PSP texture lock arguments");
+    }
+    if (rect->x < 0 || rect->y < 0 || rect->w <= 0 || rect->h <= 0 ||
+        rect->w > texture->w || rect->h > texture->h ||
+        rect->x > texture->w - rect->w || rect->y > texture->h - rect->h) {
+        return SDL_SetError("PSP texture lock rectangle is out of bounds");
+    }
+    if (psp_tex->locked) {
+        return SDL_SetError("PSP texture is already locked");
+    }
+    if (checkQueueCompletion(renderer->internal) < 0) {
+        return false;
+    }
+
+    const int bpp = SDL_BYTESPERPIXEL(texture->format);
+    const int x = rect->x * bpp;
+    const int length = rect->w * bpp;
+    const bool right = rect->x + rect->w == texture->w && texture->w < psp_tex->textureWidth;
+    const bool bottom = rect->y + rect->h == texture->h && texture->h < psp_tex->textureHeight;
+    const int end_y = rect->y + rect->h + bottom;
+    const int tile_pitch = psp_tex->swizzledPitch;
+    Uint8 *tiles = psp_tex->data;
+    const int tile_x = x >> 4;
+    const int last_tile_x = (x + length + (right ? bpp : 0) - 1) >> 4;
+    for (int y = rect->y; y < end_y; ++y) {
+        const int source_y = SDL_min(y - rect->y, rect->h - 1);
+        const Uint8 *row = pixels + source_y * pitch;
+        writeSwizzledRow(tiles, tile_pitch, y, x, row, length);
+        if (right) {
+            writeSwizzledRow(tiles, tile_pitch, y, x + length, row + length - bpp, bpp);
+        }
+    }
+    for (int y = rect->y & ~7; y < end_y; y += 8) {
+        sceKernelDcacheWritebackRange(tiles + y * tile_pitch + tile_x * 128,
+                                     (last_tile_x - tile_x + 1) * 128);
+    }
+    return true;
+}
+
+static __attribute__((noinline)) bool PSP_UpdateTexture(SDL_Renderer *renderer, SDL_Texture *texture,
                              const SDL_Rect *rect, const void *pixels, int pitch)
 {
     const Uint8 *src;
@@ -1119,6 +1181,17 @@ static bool PSP_UpdateTexture(SDL_Renderer *renderer, SDL_Texture *texture,
     PSP_UnlockTexture(renderer, texture);
 
     return true;
+}
+
+static __attribute__((section(".psp_swizzled_update")))
+bool PSP_UpdateTextureSwizzled(SDL_Renderer *renderer, SDL_Texture *texture,
+                              const SDL_Rect *rect, const void *pixels, int pitch)
+{
+    const PSP_Texture *psp_tex = texture->internal;
+    if (texture->access == SDL_TEXTUREACCESS_STATIC && textureIsSwizzled(psp_tex)) {
+        return updateSwizzledTexture(renderer, texture, rect, pixels, pitch);
+    }
+    return PSP_UpdateTexture(renderer, texture, rect, pixels, pitch);
 }
 
 /* Change the logical target immediately, but emit framebuffer state in
@@ -3042,7 +3115,7 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     renderer->UpdatePalette = PSP_UpdatePalette;
     renderer->DestroyPalette = PSP_DestroyPalette;
     renderer->ChangeTexturePalette = PSP_ChangeTexturePalette;
-    renderer->UpdateTexture = PSP_UpdateTexture;
+    renderer->UpdateTexture = PSP_UpdateTextureSwizzled;
     renderer->LockTexture = PSP_LockTexture;
     renderer->UnlockTexture = PSP_UnlockTexture;
     renderer->SetRenderTarget = PSP_SetRenderTarget;
