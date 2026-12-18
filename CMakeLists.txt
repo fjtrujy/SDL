@@ -3435,6 +3435,7 @@ elseif(PSP)
   endif()
 
   set(SDL_THREAD_PSP 1)
+  set(SDL_THREAD_GENERIC_RWLOCK_SUFFIX 1)
   sdl_glob_sources(
     "${SDL3_SOURCE_DIR}/src/thread/generic/SDL_syscond.c"
     "${SDL3_SOURCE_DIR}/src/thread/generic/SDL_syscond_c.h"
