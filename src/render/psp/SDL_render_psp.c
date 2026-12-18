@@ -179,10 +179,9 @@ typedef struct
     /* PSP-only: the generic object-validation path performs a locked hash
      * lookup per public render call. The PSP backend owns GE submission and
      * already validates its own state, so it requests the fast parameter
-     * check level unless the application explicitly chose a level. Track the
-     * prior value so it can be restored on renderer destruction. */
-    bool lowered_param_checks;      /**< SDL_TRUE if we changed the hint. */
-    char previous_param_checks[8];  /**< Prior SDL_HINT_INVALID_PARAM_CHECKS value, or empty. */
+     * check level unless the application explicitly chose a level. The hint
+     * is reset on renderer destruction so no later renderer is affected. */
+    bool lowered_param_checks;  /**< true if we lowered the hint on create. */
 } PSP_RenderData;
 
 typedef enum
@@ -3157,15 +3156,15 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
      * performs a locked hash lookup for every public render call. The PSP
      * backend owns GE submission and validates its own renderer/texture
      * state, so request the fast parameter check level unless the application
-     * explicitly chose a level. SDL_HINT_OVERRIDE lets this win over an
-     * environment/default value while leaving an application-set NORMAL or
-     * OVERRIDE value untouched. The prior value is saved and restored on
-     * destruction so a later renderer on another platform is unaffected. */
+     * explicitly chose a level. SDL_HINT_NORMAL wins over an unset or
+     * SDL_HINT_DEFAULT value but yields to an application-set NORMAL or
+     * OVERRIDE value, so a deliberate application choice is never overridden
+     * and no behavior outside this renderer is changed. The hint is reset on
+     * destruction so a later renderer is unaffected. */
     {
         const char *existing = SDL_GetHint(SDL_HINT_INVALID_PARAM_CHECKS);
         if (!existing || *existing == '\0') {
-            data->previous_param_checks[0] = '\0';
-            if (SDL_SetHintWithPriority(SDL_HINT_INVALID_PARAM_CHECKS, "1", SDL_HINT_OVERRIDE)) {
+            if (SDL_SetHintWithPriority(SDL_HINT_INVALID_PARAM_CHECKS, "1", SDL_HINT_NORMAL)) {
                 data->lowered_param_checks = true;
             }
         }
