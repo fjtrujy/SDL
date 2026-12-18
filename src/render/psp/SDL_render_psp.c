@@ -175,6 +175,14 @@ typedef struct
     unsigned int retired_palette_count;
     PSP_PaletteVersion *spare_palettes;
     unsigned int spare_palette_count;
+
+    /* PSP-only: the generic object-validation path performs a locked hash
+     * lookup per public render call. The PSP backend owns GE submission and
+     * already validates its own state, so it requests the fast parameter
+     * check level unless the application explicitly chose a level. Track the
+     * prior value so it can be restored on renderer destruction. */
+    bool lowered_param_checks;      /**< SDL_TRUE if we changed the hint. */
+    char previous_param_checks[8];  /**< Prior SDL_HINT_INVALID_PARAM_CHECKS value, or empty. */
 } PSP_RenderData;
 
 typedef enum
@@ -2955,6 +2963,13 @@ static void PSP_DestroyRenderer(SDL_Renderer *renderer)
         vfree(data->frontbuffer);
         SDL_free(data->modulation_vertices);
 
+        /* Restore the parameter check level if the PSP backend lowered it.
+         * Reset the hint so a subsequent renderer (possibly on another
+         * platform) is not affected by this PSP-only optimization. */
+        if (data->lowered_param_checks) {
+            SDL_ResetHint(SDL_HINT_INVALID_PARAM_CHECKS);
+        }
+
         SDL_free(data);
     }
 }
@@ -3137,6 +3152,24 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     renderer->InvalidateCachedState = PSP_InvalidateCachedState;
     renderer->internal = data;
     renderer->window = window;
+
+    /* PSP-only performance mechanism. The generic object-validation path
+     * performs a locked hash lookup for every public render call. The PSP
+     * backend owns GE submission and validates its own renderer/texture
+     * state, so request the fast parameter check level unless the application
+     * explicitly chose a level. SDL_HINT_OVERRIDE lets this win over an
+     * environment/default value while leaving an application-set NORMAL or
+     * OVERRIDE value untouched. The prior value is saved and restored on
+     * destruction so a later renderer on another platform is unaffected. */
+    {
+        const char *existing = SDL_GetHint(SDL_HINT_INVALID_PARAM_CHECKS);
+        if (!existing || *existing == '\0') {
+            data->previous_param_checks[0] = '\0';
+            if (SDL_SetHintWithPriority(SDL_HINT_INVALID_PARAM_CHECKS, "1", SDL_HINT_OVERRIDE)) {
+                data->lowered_param_checks = true;
+            }
+        }
+    }
 
     return true;
 }
