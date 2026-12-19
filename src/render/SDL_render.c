@@ -4260,6 +4260,22 @@ bool SDL_RenderRects(SDL_Renderer *renderer, const SDL_FRect *rects, int count)
     return true;
 }
 
+#ifdef SDL_PLATFORM_PSP
+static bool QueueSingleFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
+{
+    const SDL_RenderViewState *view = renderer->view;
+    const float scale_x = view->current_scale.x;
+    const float scale_y = view->current_scale.y;
+    const SDL_FRect scaled = {
+        rect->x * scale_x,
+        rect->y * scale_y,
+        rect->w * scale_x,
+        rect->h * scale_y
+    };
+    return QueueCmdFillRects(renderer, &scaled, 1);
+}
+#endif
+
 bool SDL_RenderFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
 {
     SDL_FRect frect;
@@ -4271,7 +4287,12 @@ bool SDL_RenderFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
         GetRenderViewportSize(renderer, &frect);
         rect = &frect;
     }
+#ifdef SDL_PLATFORM_PSP
+    // The renderer was checked above, and rect now points to a valid rectangle.
+    return QueueSingleFillRect(renderer, rect);
+#else
     return SDL_RenderFillRects(renderer, rect, 1);
+#endif
 }
 
 bool SDL_RenderFillRects(SDL_Renderer *renderer, const SDL_FRect *rects, int count)
@@ -5531,6 +5552,26 @@ end:
 }
 #endif // SDL_VIDEO_RENDER_SW
 
+#ifdef SDL_PLATFORM_PSP
+SDL_FORCE_INLINE bool PSP_GeometryIndicesValid(const void *indices, int num_indices, int size_indices, int num_vertices)
+{
+    for (int i = 0; i < num_indices; ++i) {
+        Uint32 index;
+        if (size_indices == 4) {
+            index = ((const Uint32 *)indices)[i];
+        } else if (size_indices == 2) {
+            index = ((const Uint16 *)indices)[i];
+        } else {
+            index = ((const Uint8 *)indices)[i];
+        }
+        if (index >= (Uint32)num_vertices) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool SDL_RenderGeometryRaw(SDL_Renderer *renderer,
                           SDL_Texture *texture,
                           const float *xy, int xy_stride,
@@ -5641,6 +5682,22 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *renderer,
         }
     }
 
+#ifdef SDL_PLATFORM_PSP
+    if (indices) {
+        // Dispatch once so each bounds-check loop loads a single index width.
+        bool valid;
+        if (size_indices == 4) {
+            valid = PSP_GeometryIndicesValid(indices, num_indices, 4, num_vertices);
+        } else if (size_indices == 2) {
+            valid = PSP_GeometryIndicesValid(indices, num_indices, 2, num_vertices);
+        } else {
+            valid = PSP_GeometryIndicesValid(indices, num_indices, 1, num_vertices);
+        }
+        if (!valid) {
+            return SDL_SetError("Values of 'indices' out of bounds");
+        }
+    }
+#else
     if (indices) {
         for (i = 0; i < num_indices; ++i) {
             int j;
@@ -5656,6 +5713,7 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *renderer,
             }
         }
     }
+#endif
 
     if (texture) {
         texture->last_command_generation = renderer->render_command_generation;
