@@ -48,6 +48,10 @@ struct SDL_HashTable
     Uint32 hash_mask;
     Uint32 max_probe_len;
     Uint32 num_occupied_slots;
+#ifdef SDL_PLATFORM_PSP
+    void **key_cache;
+    const void *cached_value;
+#endif
 };
 
 
@@ -97,6 +101,15 @@ SDL_HashTable *SDL_CreateHashTable(int estimated_capacity, bool threadsafe, SDL_
     table->destroy = destroy;
     return table;
 }
+
+#ifdef SDL_PLATFORM_PSP
+void SDL_SetHashTableKeyCache(SDL_HashTable *table, void **key_cache, const void *value)
+{
+    SDL_assert(table->num_occupied_slots == 0);
+    table->key_cache = key_cache;
+    table->cached_value = value;
+}
+#endif
 
 static SDL_INLINE Uint32 calc_hash(const SDL_HashTable *table, const void *key)
 {
@@ -220,6 +233,13 @@ static void delete_item(SDL_HashTable *ht, SDL_HashItem *item)
     const Uint32 hash_mask = ht->hash_mask;
     SDL_HashItem *table = ht->table;
 
+#ifdef SDL_PLATFORM_PSP
+    // Writers hold the table lock. Unpublish the key before removal or replacement.
+    if (ht->key_cache && __atomic_load_n(ht->key_cache, __ATOMIC_RELAXED) == item->key) {
+        __atomic_store_n(ht->key_cache, NULL, __ATOMIC_RELEASE);
+    }
+#endif
+
     if (ht->destroy) {
         ht->destroy(ht->userdata, item->key, item->value);
     }
@@ -328,6 +348,11 @@ bool SDL_InsertIntoHashTable(SDL_HashTable *table, const void *key, const void *
         } else {
             // This never returns NULL
             insert_item(&new_item, table->table, table->hash_mask, &table->max_probe_len);
+#ifdef SDL_PLATFORM_PSP
+            if (table->key_cache && value == table->cached_value) {
+                __atomic_store_n(table->key_cache, (void *)key, __ATOMIC_RELEASE);
+            }
+#endif
             result = true;
         }
     }
@@ -429,6 +454,11 @@ bool SDL_HashTableEmpty(SDL_HashTable *table)
 
 static void destroy_all(SDL_HashTable *table)
 {
+#ifdef SDL_PLATFORM_PSP
+    if (table->key_cache) {
+        __atomic_store_n(table->key_cache, NULL, __ATOMIC_RELEASE);
+    }
+#endif
     SDL_HashDestroyCallback destroy = table->destroy;
     if (destroy) {
         void *userdata = table->userdata;

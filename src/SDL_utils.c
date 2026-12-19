@@ -184,6 +184,9 @@ Uint32 SDL_GetNextObjectID(void)
 
 static SDL_InitState SDL_objects_init;
 static SDL_HashTable *SDL_objects;
+#ifdef SDL_PLATFORM_PSP
+void *SDL_psp_cached_renderer;
+#endif
 bool SDL_object_validation = true;
 
 static void SDLCALL SDL_InvalidParamChecksChanged(void *userdata, const char *name, const char *oldValue, const char *hint)
@@ -226,6 +229,12 @@ void SDL_SetObjectValid(void *object, SDL_ObjectType type, bool valid)
     if (SDL_ShouldInit(&SDL_objects_init)) {
         SDL_objects = SDL_CreateHashTable(0, true, SDL_HashObject, SDL_KeyMatchObject, NULL, NULL);
         const bool initialized = (SDL_objects != NULL);
+#ifdef SDL_PLATFORM_PSP
+        if (initialized) {
+            SDL_SetHashTableKeyCache(SDL_objects, &SDL_psp_cached_renderer,
+                                     (const void *)(uintptr_t)SDL_OBJECT_TYPE_RENDERER);
+        }
+#endif
         SDL_SetInitialized(&SDL_objects_init, initialized);
         if (!initialized) {
             return;

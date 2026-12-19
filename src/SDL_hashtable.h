@@ -428,6 +428,11 @@ extern int SDL_GetNumHashTableItems(SDL_HashTable *table);
  */
 extern bool SDL_HashTableEmpty(SDL_HashTable *table);
 
+#ifdef SDL_PLATFORM_PSP
+// Attach a positive lookup cache to an empty table before sharing it with readers.
+extern void SDL_SetHashTableKeyCache(SDL_HashTable *table, void **key_cache, const void *value);
+#endif
+
 /**
  * Iterate all key/value pairs in a hash table.
  *

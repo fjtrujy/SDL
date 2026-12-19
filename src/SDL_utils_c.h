@@ -82,6 +82,10 @@ extern void SDL_SetObjectsInvalid(void);
 
 extern bool SDL_object_validation;
 
+#ifdef SDL_PLATFORM_PSP
+extern void *SDL_psp_cached_renderer;
+#endif
+
 SDL_FORCE_INLINE bool SDL_ObjectValid(void *object, SDL_ObjectType type)
 {
     if (!object) {
@@ -92,6 +96,13 @@ SDL_FORCE_INLINE bool SDL_ObjectValid(void *object, SDL_ObjectType type)
         return true;
     }
 
+#ifdef SDL_PLATFORM_PSP
+    // A hit is an exact renderer registry entry published under the writer lock.
+    if (type == SDL_OBJECT_TYPE_RENDERER &&
+        __atomic_load_n(&SDL_psp_cached_renderer, __ATOMIC_ACQUIRE) == object) {
+        return true;
+    }
+#endif
     return SDL_FindObject(object, type);
 }
 
