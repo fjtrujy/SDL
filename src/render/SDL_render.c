@@ -587,7 +587,12 @@ static SDL_RenderCommand *PrepQueueCmdDraw(SDL_Renderer *renderer, const SDL_Ren
         blendMode = renderer->blendMode;
     }
 
+#ifdef SDL_PLATFORM_PSP
+    if (cmdtype != SDL_RENDERCMD_GEOMETRY &&
+        (cmdtype != SDL_RENDERCMD_FILL_RECTS || !renderer->fill_rects_use_vertex_color)) {
+#else
     if (cmdtype != SDL_RENDERCMD_GEOMETRY) {
+#endif
         result = QueueCmdSetDrawColor(renderer, color);
     }
 
@@ -4272,6 +4277,12 @@ static bool QueueSingleFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
         rect->w * scale_x,
         rect->h * scale_y
     };
+    if (renderer->AppendFillRect) {
+        const int result = renderer->AppendFillRect(renderer, &scaled);
+        if (result != 0) {
+            return result > 0;
+        }
+    }
     return QueueCmdFillRects(renderer, &scaled, 1);
 }
 #endif

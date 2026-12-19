@@ -358,6 +358,11 @@ struct SDL_Renderer
     SDL_Rect last_queued_cliprect;
     bool last_queued_cliprect_enabled;
     bool color_queued;
+#ifdef SDL_PLATFORM_PSP
+    bool fill_rects_use_vertex_color;
+    // Returns 1 if appended, 0 if a new command is needed, or -1 on failure.
+    int (*AppendFillRect)(SDL_Renderer *renderer, const SDL_FRect *rect);
+#endif
     bool viewport_queued;
     bool cliprect_queued;
 

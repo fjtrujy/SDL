@@ -1493,35 +1493,56 @@ static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SD
 }
 #undef PSP_CONVERT_GEOMETRY
 
+static inline void writeRectVertices(VertCV *verts, const SDL_FRect *rect, Uint32 color)
+{
+    verts[0].col = color;
+    verts[0].x = rect->x;
+    verts[0].y = rect->y;
+    verts[0].z = 0.0f;
+
+    verts[1].col = color;
+    verts[1].x = rect->x + rect->w;
+    verts[1].y = rect->y + rect->h;
+    verts[1].z = 0.0f;
+}
+
 static bool PSP_QueueFillRects(SDL_Renderer *renderer, SDL_RenderCommand *cmd, const SDL_FRect *rects, int count)
 {
     const size_t verticesCount = (size_t)count * 2;
     VertCV *verts = (VertCV *)allocateVertices(renderer, verticesCount, sizeof(VertCV), &cmd->data.draw.first);
     const Uint32 color = packColor(&cmd->data.draw.color, cmd->data.draw.color_scale);
-    int i;
 
-    if (verts == NULL) {
+    if (!verts) {
         return false;
     }
 
-    for (i = 0; i < count; i++, rects++) {
-        verts->col = color;
-        verts->x = rects->x;
-        verts->y = rects->y;
-        verts->z = 0.0f;
-        verts++;
+    for (int i = 0; i < count; ++i) {
+        writeRectVertices(verts + 2 * i, &rects[i], color);
+    }
+    cmd->data.draw.count = verticesCount;
+    return true;
+}
 
-        verts->col = color;
-        verts->x = rects->x + rects->w;
-        verts->y = rects->y + rects->h;
-        verts->z = 0.0f;
-        verts++;
+static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
+{
+    SDL_RenderCommand *tail = renderer->render_commands_tail;
+    if (!tail || tail->command != SDL_RENDERCMD_FILL_RECTS ||
+        !renderer->viewport_queued || !renderer->cliprect_queued ||
+        tail->data.draw.blend != renderer->blendMode ||
+        tail->data.draw.gpu_render_state != renderer->gpu_render_state ||
+        tail->data.draw.count > MAX_VERTICES - 2 ||
+        tail->data.draw.first + tail->data.draw.count * sizeof(VertCV) != renderer->vertex_data_used) {
+        return 0;
     }
 
-    // Update the vertex count
-    cmd->data.draw.count = verticesCount;
+    VertCV *verts = (VertCV *)allocateVertices(renderer, 2, sizeof(VertCV), NULL);
+    if (!verts) {
+        return -1;
+    }
 
-    return true;
+    writeRectVertices(verts, rect, packColor(&renderer->color, renderer->color_scale));
+    tail->data.draw.count += 2;
+    return 1;
 }
 
 /* Submit completed, minified screen sprites early to overlap GE work with
@@ -2439,33 +2460,21 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         {
             SDL_RenderCommand *finalcmd = cmd;
             SDL_RenderCommand *nextcmd = cmd->next;
-            SDL_RenderCommand *lastcolor = NULL;
             SDL_BlendMode thisblend = cmd->data.draw.blend;
             size_t count = cmd->data.draw.count;
             VertCV *verts = (VertCV *)(vertices + cmd->data.draw.first);
             void *expectedNextVerts = (void *)((uintptr_t)verts + count * sizeof(VertCV));
 
-            /* Draw color is part of each vertex. Merge across color
-             * commands only when the following rectangle is compatible. */
             while (nextcmd) {
-                SDL_RenderCommand *colorcmd = NULL;
-                SDL_RenderCommand *drawcmd = nextcmd;
-                if (drawcmd->command == SDL_RENDERCMD_SETDRAWCOLOR) {
-                    colorcmd = drawcmd;
-                    drawcmd = drawcmd->next;
-                }
-                if (!drawcmd || drawcmd->command != SDL_RENDERCMD_FILL_RECTS ||
-                    (vertices + drawcmd->data.draw.first) != expectedNextVerts ||
-                    count > MAX_VERTICES || drawcmd->data.draw.count > MAX_VERTICES - count ||
-                    drawcmd->data.draw.blend != thisblend) {
+                if (nextcmd->command != SDL_RENDERCMD_FILL_RECTS ||
+                    (vertices + nextcmd->data.draw.first) != expectedNextVerts ||
+                    count > MAX_VERTICES || nextcmd->data.draw.count > MAX_VERTICES - count ||
+                    nextcmd->data.draw.blend != thisblend) {
                     break;
                 }
-                if (colorcmd) {
-                    lastcolor = colorcmd;
-                }
-                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + drawcmd->data.draw.count * sizeof(VertCV));
-                count += drawcmd->data.draw.count;
-                finalcmd = drawcmd;
+                expectedNextVerts = (void *)((uintptr_t)expectedNextVerts + nextcmd->data.draw.count * sizeof(VertCV));
+                count += nextcmd->data.draw.count;
+                finalcmd = nextcmd;
                 nextcmd = finalcmd->next;
             }
 
@@ -2479,14 +2488,6 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                 }
             }
 
-            /* Preserve material color for subsequent non-colored draws,
-             * including when the rectangle batch was clipped away. */
-            if (lastcolor) {
-                if (reserveGPUListSpace(data, 4 * sizeof(uint32_t)) < 0) {
-                    return -1;
-                }
-                PSP_RenderSetDrawColor(renderer, lastcolor);
-            }
             cmd = finalcmd;
 
             break;
@@ -3139,6 +3140,9 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     renderer->QueueDrawLines = PSP_QueueDrawPoints;
     renderer->QueueGeometry = PSP_QueueGeometry;
     renderer->QueueFillRects = PSP_QueueFillRects;
+    // Rectangle vertices carry their own color and leave material color alone.
+    renderer->fill_rects_use_vertex_color = true;
+    renderer->AppendFillRect = PSP_AppendFillRect;
     renderer->QueueCopy = PSP_QueueCopy;
     renderer->RunCommandQueue = PSP_RunCommandQueue;
     renderer->RenderReadPixels = PSP_RenderReadPixels;
