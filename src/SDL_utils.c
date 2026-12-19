@@ -214,7 +214,14 @@ static void SDLCALL SDL_InvalidParamChecksChanged(void *userdata, const char *na
 
 static Uint32 SDLCALL SDL_HashObject(void *unused, const void *key)
 {
+#ifdef SDL_PLATFORM_PSP
+    // Fold address bits into the low bits used by small tables, since
+    // the low bits of allocator-aligned object pointers are mostly zero.
+    const Uint32 address = (Uint32)(uintptr_t)key;
+    return address ^ (address >> 4);
+#else
     return (Uint32)(uintptr_t)key;
+#endif
 }
 
 static bool SDL_KeyMatchObject(void *unused, const void *a, const void *b)
