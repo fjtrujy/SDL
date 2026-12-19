@@ -3655,13 +3655,25 @@ bool SDL_SetRenderDrawColor(SDL_Renderer *renderer, Uint8 r, Uint8 g, Uint8 b, U
     const float fB = (float)b / 255.0f;
     const float fA = (float)a / 255.0f;
 
+#ifdef SDL_PLATFORM_PSP
+    CHECK_RENDERER_MAGIC(renderer, false);
+
+    renderer->color = (SDL_FColor){ fR, fG, fB, fA };
+    renderer->draw_color_rgba8 = r | ((Uint32)g << 8) | ((Uint32)b << 16) | ((Uint32)a << 24);
+    renderer->draw_color_is_rgba8 = true;
+    return true;
+#else
     return SDL_SetRenderDrawColorFloat(renderer, fR, fG, fB, fA);
+#endif
 }
 
 bool SDL_SetRenderDrawColorFloat(SDL_Renderer *renderer, float r, float g, float b, float a)
 {
     CHECK_RENDERER_MAGIC(renderer, false);
 
+#ifdef SDL_PLATFORM_PSP
+    renderer->draw_color_is_rgba8 = false;
+#endif
     renderer->color.r = r;
     renderer->color.g = g;
     renderer->color.b = b;
@@ -5694,7 +5706,18 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *renderer,
     }
 
 #ifdef SDL_PLATFORM_PSP
-    if (indices) {
+    bool canonical_quad = false;
+    const SDL_RenderViewState *view = renderer->view;
+    if (!texture && renderer->AppendOpaqueQuad && num_vertices == 4 && num_indices == 6 &&
+        size_indices == sizeof(Uint32) && xy_stride == sizeof(SDL_Vertex) &&
+        color_stride == sizeof(SDL_Vertex) &&
+        view->current_scale.x == 1.0f && view->current_scale.y == 1.0f) {
+        const Uint32 *order = indices;
+        // A match proves all six indices are in range for four vertices.
+        canonical_quad = order[0] == 0 && order[1] == 1 && order[2] == 2 &&
+                         order[3] == 0 && order[4] == 2 && order[5] == 3;
+    }
+    if (indices && !canonical_quad) {
         // Dispatch once so each bounds-check loop loads a single index width.
         bool valid;
         if (size_indices == 4) {
@@ -5741,7 +5764,16 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *renderer,
     }
 #endif
 
+#ifdef SDL_PLATFORM_PSP
+    if (canonical_quad) {
+        const int result = renderer->AppendOpaqueQuad(renderer, xy, color);
+        if (result != 0) {
+            return result > 0;
+        }
+    }
+#else
     const SDL_RenderViewState *view = renderer->view;
+#endif
     return QueueCmdGeometry(renderer, texture,
                             xy, xy_stride, color, color_stride, uv, uv_stride,
                             num_vertices, indices, num_indices, size_indices,

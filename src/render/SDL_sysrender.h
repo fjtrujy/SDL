@@ -360,8 +360,12 @@ struct SDL_Renderer
     bool color_queued;
 #ifdef SDL_PLATFORM_PSP
     bool fill_rects_use_vertex_color;
+    bool draw_color_is_rgba8;
+    Uint32 draw_color_rgba8;
     // Returns 1 if appended, 0 if a new command is needed, or -1 on failure.
     int (*AppendFillRect)(SDL_Renderer *renderer, const SDL_FRect *rect);
+    int (*AppendOpaqueQuad)(SDL_Renderer *renderer, const float *xy,
+                            const SDL_FColor *color);
 #endif
     bool viewport_queued;
     bool cliprect_queued;

@@ -1459,11 +1459,90 @@ SDL_FORCE_INLINE void convertTCV(VertTCV *v, const PSP_GeometryInput *g, int ind
         }                                                                         \
     } while (0)
 
+static int queueOpaqueScreenQuad(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
+                                 const float *xy, const SDL_FColor *color, bool append)
+{
+    if (((PSP_RenderData *)renderer->internal)->bound_target ||
+        cmd->data.draw.blend != SDL_BLENDMODE_NONE || color->a != 1.0f) {
+        return 0;
+    }
+
+    const float *b = (const float *)((const Uint8 *)xy + sizeof(SDL_Vertex));
+    const float *c = (const float *)((const Uint8 *)xy + 2 * sizeof(SDL_Vertex));
+    const float *d = (const float *)((const Uint8 *)xy + 3 * sizeof(SDL_Vertex));
+    const float x0 = xy[0], y0 = xy[1], x1 = c[0], y1 = c[1];
+    if (!(x0 >= 0.0f && x1 <= 512.0f && x0 < x1 &&
+          y0 >= 0.0f && y1 <= 512.0f && y0 < y1) ||
+        b[0] != x1 || b[1] != y0 || d[0] != x0 || d[1] != y1 ||
+        x0 != (float)(int)x0 || y0 != (float)(int)y0 ||
+        x1 != (float)(int)x1 || y1 != (float)(int)y1) {
+        return 0;
+    }
+
+    Uint32 first[4];
+    __builtin_memcpy(first, color, sizeof(first));
+    for (int i = 1; i < 4; ++i) {
+        Uint32 next[4];
+        __builtin_memcpy(next, (const Uint8 *)color + i * sizeof(SDL_Vertex), sizeof(next));
+        if (((first[0] ^ next[0]) | (first[1] ^ next[1]) |
+             (first[2] ^ next[2]) | (first[3] ^ next[3])) != 0) {
+            return 0;
+        }
+    }
+
+    VertCV *out = (VertCV *)allocateVertices(renderer, 2, sizeof(*out),
+                                             append ? NULL : &cmd->data.draw.first);
+    if (!out) {
+        return -1;
+    }
+    const Uint32 rgba = packColor(color, renderer->color_scale);
+    out[0].col = out[1].col = rgba;
+    out[0].x = x0;
+    out[0].y = y0;
+    out[1].x = x1;
+    out[1].y = y1;
+    out[0].z = out[1].z = 0.0f;
+    if (append) {
+        cmd->data.draw.count += 2;
+    } else {
+        cmd->data.draw.count = 2;
+        cmd->command = SDL_RENDERCMD_FILL_RECTS;
+    }
+    return 1;
+}
+
+static int PSP_AppendOpaqueQuad(SDL_Renderer *renderer, const float *xy,
+                                const SDL_FColor *color)
+{
+    SDL_RenderCommand *tail = renderer->render_commands_tail;
+    if (!tail || tail->command != SDL_RENDERCMD_FILL_RECTS ||
+        !renderer->viewport_queued || !renderer->cliprect_queued ||
+        tail->data.draw.blend != renderer->blendMode ||
+        tail->data.draw.gpu_render_state != renderer->gpu_render_state ||
+        tail->data.draw.count > MAX_VERTICES - 2 ||
+        tail->data.draw.first + tail->data.draw.count * sizeof(VertCV) != renderer->vertex_data_used) {
+        return 0;
+    }
+    return queueOpaqueScreenQuad(renderer, tail, xy, color, true);
+}
+
 static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                              const float *xy, int xy_stride, const SDL_FColor *color, int color_stride, const float *uv, int uv_stride,
                              int num_vertices, const void *indices, int num_indices, int size_indices,
                              float scale_x, float scale_y)
 {
+    if (!texture && num_vertices == 4 && num_indices == 6 && indices &&
+        size_indices == sizeof(Uint32) && xy_stride == sizeof(SDL_Vertex) &&
+        color_stride == sizeof(SDL_Vertex) && scale_x == 1.0f && scale_y == 1.0f) {
+        const Uint32 *order = indices;
+        if (order[0] == 0 && order[1] == 1 && order[2] == 2 &&
+            order[3] == 0 && order[4] == 2 && order[5] == 3) {
+            const int result = queueOpaqueScreenQuad(renderer, cmd, xy, color, false);
+            if (result != 0) {
+                return result > 0;
+            }
+        }
+    }
     const int count = indices ? num_indices : num_vertices;
     if (isAxisAlignedQuad(cmd, texture, xy, xy_stride, color_stride,
                           uv, uv_stride, num_vertices, indices, num_indices,
@@ -1540,7 +1619,11 @@ static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
         return -1;
     }
 
-    writeRectVertices(verts, rect, packColor(&renderer->color, renderer->color_scale));
+    // Quantizing a normalized byte at unit scale recovers the original byte.
+    const Uint32 color = renderer->draw_color_is_rgba8 && renderer->color_scale == 1.0f
+                             ? renderer->draw_color_rgba8
+                             : packColor(&renderer->color, renderer->color_scale);
+    writeRectVertices(verts, rect, color);
     tail->data.draw.count += 2;
     return 1;
 }
@@ -3143,6 +3226,7 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     // Rectangle vertices carry their own color and leave material color alone.
     renderer->fill_rects_use_vertex_color = true;
     renderer->AppendFillRect = PSP_AppendFillRect;
+    renderer->AppendOpaqueQuad = PSP_AppendOpaqueQuad;
     renderer->QueueCopy = PSP_QueueCopy;
     renderer->RunCommandQueue = PSP_RunCommandQueue;
     renderer->RenderReadPixels = PSP_RenderReadPixels;
