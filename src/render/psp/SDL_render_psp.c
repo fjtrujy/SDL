@@ -1479,15 +1479,21 @@ static int queueOpaqueScreenQuad(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
         return 0;
     }
 
-    Uint32 first[4];
-    __builtin_memcpy(first, color, sizeof(first));
-    for (int i = 1; i < 4; ++i) {
-        Uint32 next[4];
-        __builtin_memcpy(next, (const Uint8 *)color + i * sizeof(SDL_Vertex), sizeof(next));
-        if (((first[0] ^ next[0]) | (first[1] ^ next[1]) |
-             (first[2] ^ next[2]) | (first[3] ^ next[3])) != 0) {
-            return 0;
-        }
+    Uint32 first[4], second[4], third[4], fourth[4];
+    // These are float-aligned color records separated by SDL_Vertex strides.
+    const Uint8 *colors = __builtin_assume_aligned(color, sizeof(float));
+    __builtin_memcpy(first, colors, sizeof(first));
+    __builtin_memcpy(second, colors + sizeof(SDL_Vertex), sizeof(second));
+    __builtin_memcpy(third, colors + 2 * sizeof(SDL_Vertex), sizeof(third));
+    __builtin_memcpy(fourth, colors + 3 * sizeof(SDL_Vertex), sizeof(fourth));
+    Uint32 difference = 0;
+    for (int channel = 0; channel < 4; ++channel) {
+        difference |= (first[channel] ^ second[channel]) |
+                      (first[channel] ^ third[channel]) |
+                      (first[channel] ^ fourth[channel]);
+    }
+    if (difference) {
+        return 0;
     }
 
     VertCV *out = (VertCV *)allocateVertices(renderer, 2, sizeof(*out),
