@@ -1526,6 +1526,35 @@ static int PSP_AppendOpaqueQuad(SDL_Renderer *renderer, const float *xy,
     return queueOpaqueScreenQuad(renderer, tail, xy, color, true);
 }
 
+static bool PSP_QueueFullTextureFlip(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
+                                     SDL_Texture *texture, float x0, float y0, float x1, float y1)
+{
+    VertTCV *verts = allocateVertices(renderer, 6, sizeof(*verts), &cmd->data.draw.first);
+    if (!verts) {
+        return false;
+    }
+
+    const float u = (float)texture->w, v = (float)texture->h;
+    const Uint32 color = packColor(&cmd->data.draw.color, cmd->data.draw.color_scale);
+    verts[0] = (VertTCV){ .u = 0, .v = 0, .col = color, .x = x0, .y = y0, .z = 0 };
+    verts[1] = (VertTCV){ .u = u, .v = 0, .col = color, .x = x1, .y = y0, .z = 0 };
+    verts[2] = (VertTCV){ .u = u, .v = v, .col = color, .x = x1, .y = y1, .z = 0 };
+    verts[3] = verts[0];
+    verts[4] = verts[2];
+    verts[5] = (VertTCV){ .u = 0, .v = v, .col = color, .x = x0, .y = y1, .z = 0 };
+    cmd->data.draw.count = 6;
+
+    // Keep the existing batch compaction rules for exact nearest magnification.
+    if (cmd->data.draw.texture_scale_mode == SDL_SCALEMODE_NEAREST &&
+        texture->w > 0 && texture->h > 0 &&
+        (int)(x1 - x0) % texture->w == 0 && (int)(y1 - y0) % texture->h == 0) {
+        PSP_RenderData *data = renderer->internal;
+        cmd->command = SDL_RENDERCMD_COPY_EX;
+        data->queued_axis_quads = true;
+    }
+    return true;
+}
+
 static bool PSP_QueueGeometry(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                              const float *xy, int xy_stride, const SDL_FColor *color, int color_stride, const float *uv, int uv_stride,
                              int num_vertices, const void *indices, int num_indices, int size_indices,
@@ -3222,6 +3251,7 @@ static bool PSP_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
     renderer->QueueDrawPoints = PSP_QueueDrawPoints;
     renderer->QueueDrawLines = PSP_QueueDrawPoints;
     renderer->QueueGeometry = PSP_QueueGeometry;
+    renderer->QueueFullTextureFlip = PSP_QueueFullTextureFlip;
     renderer->QueueFillRects = PSP_QueueFillRects;
     // Rectangle vertices carry their own color and leave material color alone.
     renderer->fill_rects_use_vertex_color = true;

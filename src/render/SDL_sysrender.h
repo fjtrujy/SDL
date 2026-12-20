@@ -364,6 +364,8 @@ struct SDL_Renderer
     Uint32 draw_color_rgba8;
     // Returns 1 if appended, 0 if a new command is needed, or -1 on failure.
     int (*AppendFillRect)(SDL_Renderer *renderer, const SDL_FRect *rect);
+    bool (*QueueFullTextureFlip)(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
+                                 SDL_Texture *texture, float x0, float y0, float x1, float y1);
     int (*AppendOpaqueQuad)(SDL_Renderer *renderer, const float *xy,
                             const SDL_FColor *color);
 #endif

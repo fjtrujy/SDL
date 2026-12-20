@@ -4630,6 +4630,36 @@ bool SDL_RenderTextureRotated(SDL_Renderer *renderer, SDL_Texture *texture,
     const float scale_x = view->current_scale.x;
     const float scale_y = view->current_scale.y;
 
+#ifdef SDL_PLATFORM_PSP
+    // Integral, bounded rectangles round-trip exactly around their default center.
+    if (renderer->QueueFullTextureFlip && !srcrect && !center && angle == 0.0 &&
+        flip != SDL_FLIP_NONE && !(flip & ~(SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL)) &&
+        real_srcrect.w == (float)texture->w && real_srcrect.h == (float)texture->h &&
+        scale_x == 1.0f && scale_y == 1.0f &&
+        dstrect->x >= -512.0f && dstrect->x <= 512.0f &&
+        dstrect->y >= -512.0f && dstrect->y <= 512.0f &&
+        dstrect->w > 0.0f && dstrect->w <= 512.0f &&
+        dstrect->h > 0.0f && dstrect->h <= 512.0f &&
+        dstrect->x == (float)(int)dstrect->x && dstrect->y == (float)(int)dstrect->y &&
+        dstrect->w == (float)(int)dstrect->w && dstrect->h == (float)(int)dstrect->h) {
+        const float left = dstrect->x, right = left + dstrect->w;
+        const float top = dstrect->y, bottom = top + dstrect->h;
+        const float x0 = (flip & SDL_FLIP_HORIZONTAL) ? right : left;
+        const float x1 = (flip & SDL_FLIP_HORIZONTAL) ? left : right;
+        const float y0 = (flip & SDL_FLIP_VERTICAL) ? bottom : top;
+        const float y1 = (flip & SDL_FLIP_VERTICAL) ? top : bottom;
+        SDL_RenderCommand *cmd = PrepQueueCmdDraw(renderer, SDL_RENDERCMD_GEOMETRY, texture);
+        if (!cmd) {
+            return false;
+        }
+        if (!renderer->QueueFullTextureFlip(renderer, cmd, texture, x0, y0, x1, y1)) {
+            cmd->command = SDL_RENDERCMD_NO_OP;
+            return false;
+        }
+        return true;
+    }
+#endif
+
     const bool use_rendergeometry = (!renderer->QueueCopyEx);
     if (use_rendergeometry) {
         float xy[8];
