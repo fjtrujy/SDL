@@ -27,6 +27,12 @@ void yuv420_rgb565_std(
         uint8_t *rgb, uint32_t rgb_stride,
         YCbCrType yuv_type);
 
+#ifdef SDL_PLATFORM_PSP
+void yuv420_bgr565_std(uint32_t width, uint32_t height,
+        const uint8_t *y, const uint8_t *u, const uint8_t *v, uint32_t y_stride, uint32_t uv_stride,
+        uint8_t *rgb, uint32_t rgb_stride, YCbCrType yuv_type);
+#endif
+
 void yuv420_rgb24_std(
         uint32_t width, uint32_t height,
         const uint8_t *y, const uint8_t *u, const uint8_t *v, uint32_t y_stride, uint32_t uv_stride,

@@ -564,6 +564,17 @@ static bool yuv_rgb_std(
         src_format == SDL_PIXELFORMAT_IYUV) {
 
         switch (dst_format) {
+#ifdef SDL_PLATFORM_PSP
+        case SDL_PIXELFORMAT_BGR565:
+            if (width > 0 && height > 0 && height <= SDL_MAX_SINT32 &&
+                y_stride >= width && y_stride <= SDL_MAX_SINT32 &&
+                rgb_stride / 2 >= width && rgb_stride <= SDL_MAX_SINT32 &&
+                (((uintptr_t)rgb | rgb_stride) & 1) == 0) {
+                yuv420_bgr565_std(width, height, y, u, v, y_stride, uv_stride, rgb, rgb_stride, yuv_type);
+                return true;
+            }
+            break;
+#endif
         case SDL_PIXELFORMAT_RGB565:
             yuv420_rgb565_std(width, height, y, u, v, y_stride, uv_stride, rgb, rgb_stride, yuv_type);
             return true;

@@ -59,6 +59,13 @@ static uint16_t clamp16(int32_t v)
 #define RGB_FORMAT			RGB_FORMAT_RGB565
 #include "yuv_rgb_std_func.h"
 
+#ifdef SDL_PLATFORM_PSP
+#define STD_FUNCTION_NAME   yuv420_bgr565_std
+#define YUV_FORMAT          YUV_FORMAT_420
+#define RGB_FORMAT          RGB_FORMAT_BGR565
+#include "yuv_rgb_std_func.h"
+#endif
+
 #define STD_FUNCTION_NAME	yuv420_rgb24_std
 #define YUV_FORMAT			YUV_FORMAT_420
 #define RGB_FORMAT			RGB_FORMAT_RGB24

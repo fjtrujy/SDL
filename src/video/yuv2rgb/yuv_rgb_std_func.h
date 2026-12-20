@@ -16,6 +16,16 @@
 		(((Uint16)clampU8(y_tmp+b_tmp)) >> 3); \
 	rgb_ptr += 2
 
+#elif defined(SDL_PLATFORM_PSP) && RGB_FORMAT == RGB_FORMAT_BGR565
+
+// Match the ARGB8888 intermediate followed by BGR565 packing.
+#define PACK_PIXEL(rgb_ptr) \
+    *(Uint16 *)rgb_ptr = \
+        (((Uint16)clampU8(y_tmp+b_tmp) & 0xF8) << 8) | \
+        (((Uint16)clampU8(y_tmp+g_tmp) & 0xFC) << 3) | \
+        ((Uint16)clampU8(y_tmp+r_tmp) >> 3); \
+    rgb_ptr += 2
+
 #elif RGB_FORMAT == RGB_FORMAT_RGB24
 
 #define PACK_PIXEL(rgb_ptr) \

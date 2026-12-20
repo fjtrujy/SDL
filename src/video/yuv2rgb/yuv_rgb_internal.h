@@ -85,3 +85,7 @@ static const RGB2YUVParam RGB2YUV[] = {
 #define RGB_FORMAT_ABGR		6
 #define RGB_FORMAT_XBGR2101010  7
 #define RGB_FORMAT_RGB48	8
+
+#ifdef SDL_PLATFORM_PSP
+#define RGB_FORMAT_BGR565   9
+#endif
