@@ -1532,6 +1532,18 @@ static int PSP_AppendOpaqueQuad(SDL_Renderer *renderer, const float *xy,
     return queueOpaqueScreenQuad(renderer, tail, xy, color, true);
 }
 
+static __attribute__((noinline)) Uint32 packFlipColor(const SDL_FColor *mod, float scale)
+{
+    if (mod->r == mod->g && mod->g == mod->b) {
+        if (mod->a >= 1.0f && mod->r * scale >= 1.0f) {
+            return 0xffffffffu;
+        }
+        const Uint32 gray = quantizeColor(mod->r, scale);
+        return (gray * 0x010101u) | ((Uint32)quantizeColor(mod->a, 1.0f) << 24);
+    }
+    return packColor(mod, scale);
+}
+
 static bool PSP_QueueFullTextureFlip(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
                                      SDL_Texture *texture, float x0, float y0, float x1, float y1)
 {
@@ -1541,7 +1553,7 @@ static bool PSP_QueueFullTextureFlip(SDL_Renderer *renderer, SDL_RenderCommand *
     }
 
     const float u = (float)texture->w, v = (float)texture->h;
-    const Uint32 color = packColor(&cmd->data.draw.color, cmd->data.draw.color_scale);
+    const Uint32 color = packFlipColor(&cmd->data.draw.color, cmd->data.draw.color_scale);
     verts[0] = (VertTCV){ .u = 0, .v = 0, .col = color, .x = x0, .y = y0, .z = 0 };
     verts[1] = (VertTCV){ .u = u, .v = 0, .col = color, .x = x1, .y = y0, .z = 0 };
     verts[2] = (VertTCV){ .u = u, .v = v, .col = color, .x = x1, .y = y1, .z = 0 };
@@ -1667,7 +1679,7 @@ static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
  * CPU queue generation. Preserve batching for render-target passes and
  * native-size copies, where incremental submission can be slower. SDL
  * recycles the queue; the backend retains vertices until the GE fence. */
-#define PSP_SPRITE_SUBMIT_BYTES 2048u
+#define PSP_SPRITE_SUBMIT_BYTES 2560u
 
 static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
                               const SDL_FRect *src, const SDL_FRect *dst)
