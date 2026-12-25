@@ -1102,23 +1102,30 @@ static void PSP_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *texture)
 }
 
 /* The GE only samples static textures. Retire queued samples before
- * updating their existing tiles, and keep the allocation and layout.
+ * updating tiles in place, keeping the existing allocation.
  * The PSP linker places this uncommon path after the main text section. */
-static void writeSwizzledRow(Uint8 *tiles, int pitch, int y, int x,
-                            const Uint8 *pixels, int length)
+static __attribute__((noinline, optimize("Os"), section(".psp_swizzled_update")))
+void writeSwizzledRow(Uint8 *tiles, int pitch, int y, int x,
+                      const Uint8 *pixels, int length)
 {
     Uint8 *row = tiles + (y & ~7) * pitch + (y & 7) * 16;
     while (length > 0) {
         const int offset = x & 15;
         const int bytes = SDL_min(length, 16 - offset);
-        SDL_memcpy(row + (x >> 4) * 128 + offset, pixels, bytes);
+        Uint8 *dst = row + (x >> 4) * 128 + offset;
+        /* Complete tile rows start on a 16-byte boundary. */
+        if (bytes == 16 && ((uintptr_t)pixels & 3) == 0) {
+            memcpy(__builtin_assume_aligned(dst, 4), __builtin_assume_aligned(pixels, 4), 16);
+        } else {
+            SDL_memcpy(dst, pixels, bytes);
+        }
         x += bytes;
         pixels += bytes;
         length -= bytes;
     }
 }
 
-static __attribute__((noinline, section(".psp_swizzled_update")))
+static __attribute__((noinline, optimize("O2"), section(".psp_swizzled_update")))
 bool updateSwizzledTexture(SDL_Renderer *renderer, SDL_Texture *texture,
                            const SDL_Rect *rect, const Uint8 *pixels, int pitch)
 {
@@ -1160,6 +1167,9 @@ bool updateSwizzledTexture(SDL_Renderer *renderer, SDL_Texture *texture,
         sceKernelDcacheWritebackRange(tiles + y * tile_pitch + tile_x * 128,
                                      (last_tile_x - tile_x + 1) * 128);
     }
+    if (psp_tex->storage == PSP_TEXTURE_RAM_LINEAR) {
+        psp_tex->storage = PSP_TEXTURE_RAM_SWIZZLED;
+    }
     return true;
 }
 
@@ -1194,8 +1204,15 @@ static __attribute__((section(".psp_swizzled_update")))
 bool PSP_UpdateTextureSwizzled(SDL_Renderer *renderer, SDL_Texture *texture,
                               const SDL_Rect *rect, const void *pixels, int pitch)
 {
-    const PSP_Texture *psp_tex = texture->internal;
-    if (texture->access == SDL_TEXTUREACCESS_STATIC && textureIsSwizzled(psp_tex)) {
+    PSP_Texture *psp_tex = texture->internal;
+    /* Only convert a linear allocation when the upload covers every tile.
+     * Matching widths excludes narrow rows padded to a 16-byte pitch.
+     * The writer validates the rectangle and retires GE reads first. */
+    if (texture->access == SDL_TEXTUREACCESS_STATIC &&
+        (textureIsSwizzled(psp_tex) ||
+         (psp_tex->storage == PSP_TEXTURE_RAM_LINEAR && psp_tex->format == GU_PSM_8888 &&
+          rect && rect->w == psp_tex->swizzledWidth && rect->h == psp_tex->swizzledHeight &&
+          psp_tex->width == psp_tex->swizzledWidth))) {
         return updateSwizzledTexture(renderer, texture, rect, pixels, pitch);
     }
     return PSP_UpdateTexture(renderer, texture, rect, pixels, pitch);
