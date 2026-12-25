@@ -1018,8 +1018,9 @@ static bool PSP_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_
     return true;
 }
 
-static bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
-                           const SDL_Rect *rect, void **pixels, int *pitch)
+static __attribute__((noinline))
+bool lockTextureStorage(SDL_Renderer *renderer, SDL_Texture *texture,
+                        const SDL_Rect *rect, void **pixels, int *pitch)
 {
     PSP_Texture *psp_tex = (PSP_Texture *)texture->internal;
 
@@ -1051,6 +1052,41 @@ static bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
     psp_tex->locked_rect = *rect;
     psp_tex->full_writeback = was_swizzled;
     psp_tex->locked = true;
+
+    return true;
+}
+
+/* Preserve the screen binding across a successful internal flush.
+ * A public flush still invalidates it for external GE users. */
+static __attribute__((noinline, section(".psp_swizzled_update")))
+bool submitScreenQueue(SDL_Renderer *renderer)
+{
+    if (!SDL_FlushRenderer(renderer)) {
+        return false;
+    }
+    ((PSP_RenderData *)renderer->internal)->target_dirty = false;
+    return true;
+}
+
+static __attribute__((noinline, optimize("Os"), section(".psp_swizzled_update")))
+bool PSP_LockTexture(SDL_Renderer *renderer, SDL_Texture *texture,
+                     const SDL_Rect *rect, void **pixels, int *pitch)
+{
+    PSP_Texture *psp_tex = texture->internal;
+    if (!lockTextureStorage(renderer, texture, rect, pixels, pitch)) {
+        return false;
+    }
+    /* A lone screen clear cannot sample the locked texture. Let the GE
+     * run it while the CPU fills the streaming image. */
+    if (texture->access == SDL_TEXTUREACCESS_STREAMING && psp_tex->format != GU_PSM_T8 &&
+        !renderer->target && renderer->render_commands &&
+        renderer->render_commands == renderer->render_commands_tail &&
+        renderer->render_commands->command == SDL_RENDERCMD_CLEAR &&
+        !submitScreenQueue(renderer)) {
+        psp_tex->locked = false;
+        *pixels = NULL;
+        return false;
+    }
 
     return true;
 }
@@ -1701,19 +1737,24 @@ static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
     return 1;
 }
 
-/* Submit completed, minified screen sprites early to overlap GE work with
- * CPU queue generation. Preserve batching for render-target passes and
- * native-size copies, where incremental submission can be slower. SDL
- * recycles the queue; the backend retains vertices until the GE fence. */
+/* Let the GE start screen batches while the CPU queues more sprites.
+ * Keep render-target passes together. SDL recycles the command queue
+ * while the backend retains submitted vertices until the GE fence. */
 #define PSP_SPRITE_SUBMIT_BYTES 2560u
 
 static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
                               const SDL_FRect *src, const SDL_FRect *dst)
 {
-    if (renderer->vertex_data_used >= PSP_SPRITE_SUBMIT_BYTES &&
-        (!renderer->target && texture->access != SDL_TEXTUREACCESS_TARGET &&
-         ((float)src->w > dst->w || (float)src->h > dst->h))) {
-        return SDL_FlushRenderer(renderer) ? 0 : -1;
+    const size_t used = renderer->vertex_data_used;
+    /* Start screen-wide backgrounds while the CPU queues the foreground.
+     * Streaming and pixel-art copies get one earlier submission point.
+     * Mixed batches that skip it still use the normal upper bound. */
+    if ((dst->w >= PSP_SCREEN_WIDTH || used >= PSP_SPRITE_SUBMIT_BYTES ||
+         (used == 40 * 2 * sizeof(VertTV) &&
+          (texture->access == SDL_TEXTUREACCESS_STREAMING || texture->scaleMode == SDL_SCALEMODE_PIXELART))) &&
+        (src->w >= dst->w || src->h >= dst->h) &&
+        !renderer->target && texture->access != SDL_TEXTUREACCESS_TARGET) {
+        return submitScreenQueue(renderer) ? 0 : -1;
     }
     return 0;
 }
@@ -1738,20 +1779,19 @@ static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Te
         }
         fillSpriteVertices(verts, 1, sliceWidth, srcrect, dstrect);
         cmd->data.draw.count = 2;
-        return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
+    } else {
+        slices = SDL_ceilf(dstrect->w / sliceWidth);
+        if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
+            return SDL_OutOfMemory();
+        }
+        verticesCount = (size_t)slices * 2;
+        verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
+        if (!verts) {
+            return false;
+        }
+        fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
+        cmd->data.draw.count = verticesCount;
     }
-    slices = SDL_ceilf(dstrect->w / sliceWidth);
-    if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
-        return SDL_OutOfMemory();
-    }
-    verticesCount = (size_t)slices * 2;
-    verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
-    if (!verts) {
-        return false;
-    }
-    fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
-    cmd->data.draw.count = verticesCount;
-
     return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
 }
 
