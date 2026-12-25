@@ -1109,19 +1109,28 @@ void writeSwizzledRow(Uint8 *tiles, int pitch, int y, int x,
                       const Uint8 *pixels, int length)
 {
     Uint8 *row = tiles + (y & ~7) * pitch + (y & 7) * 16;
-    while (length > 0) {
-        const int offset = x & 15;
-        const int bytes = SDL_min(length, 16 - offset);
-        Uint8 *dst = row + (x >> 4) * 128 + offset;
-        /* Complete tile rows start on a 16-byte boundary. */
-        if (bytes == 16 && ((uintptr_t)pixels & 3) == 0) {
-            memcpy(__builtin_assume_aligned(dst, 4), __builtin_assume_aligned(pixels, 4), 16);
-        } else {
-            SDL_memcpy(dst, pixels, bytes);
+    /* Finish a leading partial tile before entering the fixed-stride loop. */
+    while (x & 15) {
+        row[(x & ~15) * 8 + (x & 15)] = *pixels++;
+        ++x;
+        if (--length == 0) {
+            return;
         }
-        x += bytes;
-        pixels += bytes;
-        length -= bytes;
+    }
+    /* Adjacent 16-byte segments start 128 bytes apart in tile order. */
+    const int whole = length & ~15;
+    Uint8 *dst = row + x * 8;
+    if (((uintptr_t)pixels & 3) == 0) {
+        for (int i = 0; i != whole; i += 16) {
+            memcpy(__builtin_assume_aligned(dst + i * 8, 4), __builtin_assume_aligned(pixels + i, 4), 16);
+        }
+    } else {
+        for (int i = 0; i != whole; i += 16) {
+            memcpy(__builtin_assume_aligned(dst + i * 8, 4), pixels + i, 16);
+        }
+    }
+    for (int i = whole; i < length; ++i) {
+        dst[whole * 8 + (i - whole)] = pixels[i];
     }
 }
 
