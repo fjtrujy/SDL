@@ -28,6 +28,10 @@
 #include <sys/param.h>
 #include <pspdisplay.h>
 #include <pspgu.h>
+/* Opt in with an SDK providing the sceGup packet recorder. */
+#ifdef SDL_PSP_USE_GUP
+#include <pspgup.h>
+#endif
 #include <pspthreadman.h>
 #include <psputils.h>
 #include <vram.h>
@@ -1741,7 +1745,11 @@ static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
  * Keep render-target passes together. SDL recycles the command queue
  * while the backend retains submitted vertices until the GE fence. */
 #define PSP_SPRITE_SUBMIT_BYTES 2560u
+#define PSP_SPRITE_EARLY_BYTES (40 * 2 * sizeof(VertTV))
 
+#ifdef SDL_PSP_USE_GUP
+__attribute__((noinline, section(".psp_sprite_submit")))
+#endif
 static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
                               const SDL_FRect *src, const SDL_FRect *dst)
 {
@@ -1750,7 +1758,7 @@ static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
      * Streaming and pixel-art copies get one earlier submission point.
      * Mixed batches that skip it still use the normal upper bound. */
     if ((dst->w >= PSP_SCREEN_WIDTH || used >= PSP_SPRITE_SUBMIT_BYTES ||
-         (used == 40 * 2 * sizeof(VertTV) &&
+         (used == PSP_SPRITE_EARLY_BYTES &&
           (texture->access == SDL_TEXTUREACCESS_STREAMING || texture->scaleMode == SDL_SCALEMODE_PIXELART))) &&
         (src->w >= dst->w || src->h >= dst->h) &&
         !renderer->target && texture->access != SDL_TEXTUREACCESS_TARGET) {
@@ -1759,6 +1767,64 @@ static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
     return 0;
 }
 
+#ifdef SDL_PSP_USE_GUP
+static __attribute__((noinline, section(".psp_sprite_submit")))
+bool queueSlicedCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
+                     const SDL_FRect *srcrect, const SDL_FRect *dstrect)
+{
+    VertTV *verts;
+    const int sliceWidth = spriteSliceWidth(renderer);
+    float slices;
+    size_t verticesCount;
+
+    slices = SDL_ceilf(dstrect->w / sliceWidth);
+    if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
+        return SDL_OutOfMemory();
+    }
+    verticesCount = (size_t)slices * 2;
+    verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
+    if (!verts) {
+        return false;
+    }
+    fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
+    cmd->data.draw.count = verticesCount;
+    return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
+}
+
+static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
+                         const SDL_FRect *srcrect, const SDL_FRect *dstrect)
+{
+    if (!texture || !(dstrect->h > 0.0f)) {
+        return SDL_SetError("Invalid PSP sprite rectangle");
+    }
+    /* Positive binary32 widths sort in unsigned order. Only [1,32]
+     * fits a single slice unconditionally in both framebuffer depths.
+     * Check all other widths, including NaNs, before slicing. */
+    Uint32 width;
+    __builtin_memcpy(&width, &dstrect->w, sizeof(width));
+    if (width - 0x3f800000u > 0x42000000u - 0x3f800000u) {
+        if (!(dstrect->w > 0.0f)) {
+            return SDL_SetError("Invalid PSP sprite rectangle");
+        }
+        return queueSlicedCopy(renderer, cmd, texture, srcrect, dstrect);
+    }
+    VertTV *verts = allocateVertices(renderer, 2, sizeof(VertTV), &cmd->data.draw.first);
+    if (!verts) {
+        return false;
+    }
+    fillSpriteVertices(verts, 1, 32, srcrect, dstrect);
+    cmd->data.draw.count = 2;
+
+    /* A single slice cannot cover the screen. Only the two byte
+     * thresholds can trigger early submission for these copies. */
+    const size_t used = renderer->vertex_data_used;
+    if (used < PSP_SPRITE_SUBMIT_BYTES && used != PSP_SPRITE_EARLY_BYTES) {
+        return true;
+    }
+    return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
+}
+
+#else
 static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                          const SDL_FRect *srcrect, const SDL_FRect *dstrect)
 {
@@ -1794,6 +1860,8 @@ static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Te
     }
     return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
 }
+
+#endif
 
 static inline int PSP_RenderSetViewPort(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
@@ -2492,6 +2560,102 @@ static size_t compactAxisAlignedQuads(SDL_RenderCommand *cmd, void *vertices, si
     return vertsize;
 }
 
+#ifdef SDL_PSP_USE_GUP
+/* Leave the first draw on GU_DIRECT so the GE can start immediately.
+ * Record consecutive indexed images with the same CLUT and sampler in
+ * the current list segment. The segment stays alive until its GE fence. */
+static __attribute__((noinline, section(".psp_indexed_copy")))
+SDL_RenderCommand *submitIndexedRun(SDL_Renderer *renderer, SDL_RenderCommand *previous, Uint8 *vertices)
+{
+    PSP_RenderData *data = renderer->internal;
+    SDL_RenderCommand *first = previous->next;
+    const size_t budget = GPU_DRAW_BUDGET_BYTES;
+    if (data->bound_target || first->data.draw.count != 2) {
+        return previous;
+    }
+    PSP_Texture *initial = first->data.draw.texture->internal;
+    if (initial->format != GU_PSM_T8) {
+        return previous;
+    }
+    SDL_RenderCommand *end = first;
+    unsigned int n = 0;
+    for (SDL_RenderCommand *cmd = first->next; cmd && n < 64; cmd = cmd->next) {
+        if (cmd->command != SDL_RENDERCMD_COPY || cmd->data.draw.count != 2 ||
+            cmd->data.draw.texture == end->data.draw.texture ||
+            cmd->data.draw.blend != first->data.draw.blend || !sameSampling(first, cmd)) {
+            break;
+        }
+        SDL_Texture *texture = cmd->data.draw.texture;
+        PSP_Texture *t = texture->internal;
+        if (t->format != GU_PSM_T8 || texture->access != SDL_TEXTUREACCESS_STREAMING ||
+            t->palette->current != initial->palette->current) {
+            break;
+        }
+        end = cmd;
+        ++n;
+    }
+    if (n < 4) {
+        return previous;
+    }
+
+    /* Let the GE begin each group while the CPU records the next.
+     * Reserve eight words per copy plus RET, alignment, jump and call
+     * per group before committing any draw. */
+    const unsigned int group = 16;
+    const unsigned int groups = (n + group - 1) / group;
+    const unsigned int required = 8 * n * sizeof(Uint32) + groups * 36;
+    const size_t used = sceGuCheckList();
+    if (used > data->list_capacity || budget + required + GPU_LIST_END_BYTES > data->list_capacity - used) {
+        return previous;
+    }
+    if (!PSP_SetDrawState(data)) {
+        return end;
+    }
+    PSP_TextureState state = { 0 };
+    VertTV *start = (VertTV *)(vertices + first->data.draw.first);
+    if (first->data.draw.texture_scale_mode != SDL_SCALEMODE_LINEAR) {
+        biasDirectSprites(&data->drawstate, start, 2);
+    }
+    PSP_OffsetVertTV(&data->drawstate, start, 2);
+    prepareTextureForUpload(renderer, first->data.draw.texture);
+    bindTexture(data, &state, initial, false, first);
+    setShadeModel(data, GU_FLAT);
+    setBlendMode(data, first->data.draw.blend);
+    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, NULL, start);
+    SDL_RenderCommand *cmd = first;
+    while (n) {
+        const unsigned int count = SDL_min(n, group);
+        const unsigned int bytes = (8 * count + 1) * sizeof(Uint32);
+        void *base = sceGuGetMemory(bytes + 12);
+        if (!base) {
+            return (SDL_SetError("PSP indexed packet allocation failed"), NULL);
+        }
+        void *list = (void *)(((uintptr_t)base + 15) & ~(uintptr_t)15);
+        SceGupContext packet;
+        sceGupStartUncached(&packet, list, bytes);
+        for (unsigned int i = 0; i < count; ++i) {
+            cmd = cmd->next;
+            SDL_Texture *texture = cmd->data.draw.texture;
+            PSP_Texture *t = texture->internal;
+            VertTV *v = (VertTV *)(vertices + cmd->data.draw.first);
+            if (state.filter != GU_LINEAR) {
+                biasDirectSprites(&data->drawstate, v, 2);
+            }
+            PSP_OffsetVertTV(&data->drawstate, v, 2);
+            prepareTextureForUpload(renderer, texture);
+            sceGupTexImage(&packet, 0, t->textureWidth, t->textureHeight, t->width, t->data);
+            sceGupDrawArray(&packet, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, NULL, v);
+        }
+        sceGupPutRet(&packet);
+        if (sceGupEnd(&packet) < 0 || sceGuCallList(list) < 0) {
+            return (SDL_SetError("PSP indexed packet submission failed"), NULL);
+        }
+        n -= count;
+    }
+    return end;
+}
+#endif
+
 static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
     PSP_RenderData *data = (PSP_RenderData *)renderer->internal;
@@ -2555,6 +2719,22 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         case SDL_RENDERCMD_SETCLIPRECT:
         {
             PSP_RenderSetClipRect(renderer, cmd);
+
+#ifdef SDL_PSP_USE_GUP
+            /* The core queues clip state before the first draw. Consume
+             * an indexed run here without touching ordinary copy dispatch. */
+            if (cmd->next && cmd->next->command == SDL_RENDERCMD_COPY &&
+                cmd->next->data.draw.texture->access == SDL_TEXTUREACCESS_STREAMING) {
+                SDL_RenderCommand *last = submitIndexedRun(renderer, cmd, vertices);
+                if (!last) {
+                    return -1;
+                }
+                if (last != cmd) {
+                    texture_state.valid = false;
+                    cmd = last;
+                }
+            }
+#endif
             break;
         }
         case SDL_RENDERCMD_SETDRAWCOLOR:
