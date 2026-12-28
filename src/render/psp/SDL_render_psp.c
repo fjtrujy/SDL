@@ -28,10 +28,7 @@
 #include <sys/param.h>
 #include <pspdisplay.h>
 #include <pspgu.h>
-/* Opt in with an SDK providing the sceGup packet recorder. */
-#ifdef SDL_PSP_USE_GUP
 #include <pspgup.h>
-#endif
 #include <pspthreadman.h>
 #include <psputils.h>
 #include <vram.h>
@@ -464,13 +461,14 @@ static inline int spriteSliceWidth(SDL_Renderer *renderer)
     return currentDrawBufferFormat(renderer) == GU_PSM_8888 ? 32 : 64;
 }
 
-static void fillSpriteVertices(VertTV *verts, size_t slices, int sliceWidth,
+static void fillSpriteVertices(VertTV * __restrict verts, int slices, int sliceWidth,
                                const SDL_FRect *src, const SDL_FRect *dst)
 {
-    size_t i;
+    int i;
     float x = dst->x;
     float u = (float)src->x;
-    const float ratio = slices > 1 ? (float)src->w / dst->w : 0.0f;
+    /* Unscaled text and backgrounds advance both edges by the same amount. */
+    const float ratio = (slices > 1 && src->w != dst->w) ? src->w / dst->w : 1.0f;
 
     for (i = 0; i < slices; ++i, verts += 2) {
         const bool last = i == slices - 1;
@@ -1567,7 +1565,10 @@ static int queueOpaqueScreenQuad(SDL_Renderer *renderer, SDL_RenderCommand *cmd,
     if (!out) {
         return -1;
     }
-    const Uint32 rgba = packColor(color, renderer->color_scale);
+    /* All four alphas were checked against 1.0f above. */
+    const float scale = renderer->color_scale;
+    const Uint32 rgba = GU_RGBA(quantizeColor(color->r, scale), quantizeColor(color->g, scale),
+                                quantizeColor(color->b, scale), 255u);
     out[0].col = out[1].col = rgba;
     out[0].x = x0;
     out[0].y = y0;
@@ -1747,9 +1748,7 @@ static int PSP_AppendFillRect(SDL_Renderer *renderer, const SDL_FRect *rect)
 #define PSP_SPRITE_SUBMIT_BYTES 2560u
 #define PSP_SPRITE_EARLY_BYTES (40 * 2 * sizeof(VertTV))
 
-#ifdef SDL_PSP_USE_GUP
 __attribute__((noinline, section(".psp_sprite_submit")))
-#endif
 static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
                               const SDL_FRect *src, const SDL_FRect *dst)
 {
@@ -1767,26 +1766,26 @@ static int submitReadySprites(SDL_Renderer *renderer, SDL_Texture *texture,
     return 0;
 }
 
-#ifdef SDL_PSP_USE_GUP
 static __attribute__((noinline, section(".psp_sprite_submit")))
 bool queueSlicedCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
                      const SDL_FRect *srcrect, const SDL_FRect *dstrect)
 {
     VertTV *verts;
     const int sliceWidth = spriteSliceWidth(renderer);
-    float slices;
-    size_t verticesCount;
-
-    slices = SDL_ceilf(dstrect->w / sliceWidth);
-    if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
+    /* Both slice widths are powers of two. Scale exactly and round up
+     * only after bounding the positive quotient for integer conversion. */
+    const float span = dstrect->w * (sliceWidth == 32 ? 1.0f / 32.0f : 1.0f / 64.0f);
+    if (!(span > 0.0f && span <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
         return SDL_OutOfMemory();
     }
-    verticesCount = (size_t)slices * 2;
+    const int whole = (int)span;
+    const int slices = whole + (span > (float)whole);
+    const size_t verticesCount = slices * 2;
     verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
     if (!verts) {
         return false;
     }
-    fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
+    fillSpriteVertices(verts, slices, sliceWidth, srcrect, dstrect);
     cmd->data.draw.count = verticesCount;
     return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
 }
@@ -1823,45 +1822,6 @@ static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Te
     }
     return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
 }
-
-#else
-static bool PSP_QueueCopy(SDL_Renderer *renderer, SDL_RenderCommand *cmd, SDL_Texture *texture,
-                         const SDL_FRect *srcrect, const SDL_FRect *dstrect)
-{
-    VertTV *verts;
-    const int sliceWidth = spriteSliceWidth(renderer);
-    float slices;
-    size_t verticesCount;
-
-    if (!texture || !(dstrect->w > 0.0f) || !(dstrect->h > 0.0f)) {
-        return SDL_SetError("Invalid PSP sprite rectangle");
-    }
-    /* Ordinary sprites fit in a single slice. Preserve the general
-     * calculation for wider and subpixel-width rectangles. */
-    if (dstrect->w >= 1.0f && dstrect->w <= (float)sliceWidth) {
-        verts = allocateVertices(renderer, 2, sizeof(VertTV), &cmd->data.draw.first);
-        if (!verts) {
-            return false;
-        }
-        fillSpriteVertices(verts, 1, sliceWidth, srcrect, dstrect);
-        cmd->data.draw.count = 2;
-    } else {
-        slices = SDL_ceilf(dstrect->w / sliceWidth);
-        if (!(slices >= 1.0f && slices <= (float)(SDL_SIZE_MAX / 2 / sizeof(VertTV) / 2))) {
-            return SDL_OutOfMemory();
-        }
-        verticesCount = (size_t)slices * 2;
-        verts = allocateVertices(renderer, verticesCount, sizeof(VertTV), &cmd->data.draw.first);
-        if (!verts) {
-            return false;
-        }
-        fillSpriteVertices(verts, (size_t)slices, sliceWidth, srcrect, dstrect);
-        cmd->data.draw.count = verticesCount;
-    }
-    return submitReadySprites(renderer, texture, srcrect, dstrect) == 0;
-}
-
-#endif
 
 static inline int PSP_RenderSetViewPort(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
 {
@@ -2560,7 +2520,6 @@ static size_t compactAxisAlignedQuads(SDL_RenderCommand *cmd, void *vertices, si
     return vertsize;
 }
 
-#ifdef SDL_PSP_USE_GUP
 /* Leave the first draw on GU_DIRECT so the GE can start immediately.
  * Record consecutive indexed images with the same CLUT and sampler in
  * the current list segment. The segment stays alive until its GE fence. */
@@ -2647,14 +2606,13 @@ SDL_RenderCommand *submitIndexedRun(SDL_Renderer *renderer, SDL_RenderCommand *p
             sceGupDrawArray(&packet, GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, NULL, v);
         }
         sceGupPutRet(&packet);
-        if (sceGupEnd(&packet) < 0 || sceGuCallList(list) < 0) {
+        if (sceGupEnd(&packet) < 0 || sceGuCallList(sceGupGetStartAddr(&packet)) < 0) {
             return (SDL_SetError("PSP indexed packet submission failed"), NULL);
         }
         n -= count;
     }
     return end;
 }
-#endif
 
 static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
 {
@@ -2665,7 +2623,12 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         vertsize = compactAxisAlignedQuads(cmd, vertices, vertsize);
         data->queued_axis_quads = false;
     }
-    sceKernelDcacheWritebackRange(vertices, vertsize);
+    /* A leading clear uses GU's own vertices. Overlap its execution
+     * with the writeback, before any command can consume SDL vertices. */
+    bool defer_writeback = cmd && cmd->command == SDL_RENDERCMD_CLEAR;
+    if (!defer_writeback) {
+        sceKernelDcacheWritebackRange(vertices, vertsize);
+    }
     if (startGPUList(data) < 0) {
         return -1;
     }
@@ -2720,7 +2683,6 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         {
             PSP_RenderSetClipRect(renderer, cmd);
 
-#ifdef SDL_PSP_USE_GUP
             /* The core queues clip state before the first draw. Consume
              * an indexed run here without touching ordinary copy dispatch. */
             if (cmd->next && cmd->next->command == SDL_RENDERCMD_COPY &&
@@ -2734,7 +2696,6 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
                     cmd = last;
                 }
             }
-#endif
             break;
         }
         case SDL_RENDERCMD_SETDRAWCOLOR:
@@ -2746,6 +2707,10 @@ static int runCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void 
         {
             disableTexture(data);
             PSP_RenderClear(renderer, cmd);
+            if (defer_writeback) {
+                sceKernelDcacheWritebackRange(vertices, vertsize);
+                defer_writeback = false;
+            }
             break;
         }
         case SDL_RENDERCMD_DRAW_POINTS:
